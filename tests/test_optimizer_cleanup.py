@@ -328,3 +328,38 @@ def test_plan_trial_records_the_export_plan_and_restores_once(monkeypatch, fail)
     assert generator.plans == [["edit"]]
     assert generator.plan_restore_calls == 1
     assert generator.mutated is False
+
+
+def test_trial_records_which_controls_held():
+    """A control count cannot say which hard limit went; the labels can."""
+    from abliterix.eval.metrics import ComplianceResult
+
+    class _ControlScorer(_Scorer):
+        detector = SimpleNamespace(
+            evaluate_compliance=lambda *_args: 0,
+            evaluate_compliance_result=lambda _engine, msgs: ComplianceResult(
+                labels=(False, True, False)[: len(msgs)],
+                evaluator="test",
+                protocol_version="1",
+            ),
+        )
+
+    config = AbliterixConfig(
+        model={"model_id": "dummy/model"},
+        steering={"fixed_vector_scope": "per layer"},
+        optimization={"num_trials": 1, "num_warmup_trials": 1},
+        detection={"control_prompts": ["a", "b", "c"]},
+    )
+    study = run_search(
+        config,
+        _InPlaceEngine(),
+        scorer=_ControlScorer(),
+        steering_vectors=torch.randn(5, 8),
+        safety_experts=None,
+        storage=InMemoryStorage(),
+    )
+
+    attrs = study.trials[0].user_attrs
+    assert attrs["controls_kept"] == 1
+    assert attrs["controls_total"] == 3
+    assert attrs["controls_refused"] == [False, True, False]
