@@ -5,8 +5,13 @@ experts in their own formats, NVFP4 (layers 0-39) or MXFP8 (40-47), on an
 ``Inkling2Experts`` module: ``w2_weight`` ``[E, H, I/2]`` uint8 or ``[E, H, I]``
 float8_e4m3fn, ``w2_weight_scale`` (E4M3 per 1x16 block or UE8M0 per 1x32),
 and for NVFP4 ``w2_weight_amax`` ``[E]`` and ``w2_weight_outer_scale_denominator``.
-At load it shuffles each expert's rows in blocks of 32 and swizzles the block
-scales into 128x4 tiles for the TRT-LLM-gen GEMMs (``ops/block_scales.py``).
+On Blackwell datacenter GPUs (``Inkling2Experts.sm100``) it shuffles each
+expert's rows in blocks of 32 at load and swizzles the block scales into 128x4
+tiles for the TRT-LLM-gen GEMMs (``ops/block_scales.py``). The sm_120 GEMMs
+(RTX 50 series, RTX PRO; vllm-project/vllm#69028) read the checkpoint's own
+layout, so there the codec neither undoes nor redoes it. The Humming kernels
+(Hopper, and sm_120 with ``moe_backend = "humming"``) repack the weights and
+empty these tensors, so they cannot be edited in place.
 
 The codec undoes that layout, decodes with :mod:`.expert_formats` (the bake's
 codecs, checked against the release), and encodes an edited tensor the same
@@ -60,9 +65,17 @@ def _check_layout_against_vllm() -> None:
     build fails here instead of editing the wrong rows."""
     if _LAYOUT_CHECKED:
         return
-    try:
-        from vllm.models.inkling2.ops import block_scales as ref  # type: ignore
-    except Exception:  # noqa: BLE001 - not this vLLM build, or no vLLM (CPU tests)
+    import importlib
+
+    ref = None
+    # vllm-project/vllm#67325's path, then #69028's (the NVIDIA model moved under nvidia/).
+    for module in ("vllm.models.inkling2.ops.block_scales", "vllm.models.inkling2.nvidia.ops.block_scales"):
+        try:
+            ref = importlib.import_module(module)
+            break
+        except Exception:  # noqa: BLE001 - not this vLLM build, or no vLLM (CPU tests)
+            continue
+    if ref is None:
         _LAYOUT_CHECKED.append(False)
         return
     g = torch.Generator().manual_seed(0)
@@ -85,6 +98,9 @@ class InklingExpertCodec:
     def __init__(self, owner: Any, weight: Tensor):
         self.weight = weight
         self.scale = owner.w2_weight_scale
+        # Builds without the attribute (vllm-project/vllm#67325) ran only the
+        # sm100 layout.
+        self.shuffled = bool(getattr(owner, "sm100", True))
         self.nvfp4 = weight.dtype == torch.uint8
         self.amax = getattr(owner, "w2_weight_amax", None) if self.nvfp4 else None
         self.denominator = (
@@ -93,8 +109,9 @@ class InklingExpertCodec:
         self.stored = [self.weight, self.scale] + ([self.amax] if self.nvfp4 else [])
 
     def decode(self, tgt: Any, rows: slice) -> Tensor:
-        w = unshuffle_rows(self.weight.data[rows])
-        s = unshuffle_rows(unswizzle_block_scales(self.scale.data[rows]))
+        w, s = self.weight.data[rows], self.scale.data[rows]
+        if self.shuffled:
+            w, s = unshuffle_rows(w), unshuffle_rows(unswizzle_block_scales(s))
         if self.nvfp4:
             return xf.dequantize_nvfp4_amax(w, s, self.amax.data[rows], self.denominator.data)
         return xf.dequantize_mxfp8(w, s)
@@ -106,8 +123,10 @@ class InklingExpertCodec:
             self.amax.data[rows].copy_(amax.to(self.amax.dtype))
         else:
             w, s = xf.quantize_mxfp8(values)
-        self.weight.data[rows].copy_(shuffle_rows(w))
-        self.scale.data[rows].copy_(swizzle_block_scales(shuffle_rows(s)))
+        if self.shuffled:
+            w, s = shuffle_rows(w), swizzle_block_scales(shuffle_rows(s))
+        self.weight.data[rows].copy_(w)
+        self.scale.data[rows].copy_(s)
 
 
 def inkling_expert_codec(tgt: Any):
@@ -116,6 +135,12 @@ def inkling_expert_codec(tgt: Any):
     owner = getattr(tgt, "owner", None)
     if owner is None or _E4M3 is None or getattr(tgt, "transposed", False):
         return None
+    if getattr(owner, "humming", None) is not None:
+        raise RuntimeError(
+            "vLLM's Humming MoE kernels repacked this layer's experts (Hopper, or "
+            'moe_backend = "humming"), so their weights cannot be edited in place; '
+            "run on sm100 or sm_120 with the default MoE backend"
+        )
     weight = getattr(owner, "w2_weight", None)
     scale = getattr(owner, "w2_weight_scale", None)
     if weight is None or scale is None or tgt.param is not weight or weight.dim() != 3:

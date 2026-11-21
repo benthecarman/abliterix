@@ -1,6 +1,6 @@
 """vLLM's Inkling 2 experts in the release formats: a trial edits the weights
-vLLM holds (rows shuffled, scales swizzled, experts split across ranks) into
-what the bake writes for the same plan."""
+vLLM holds (on sm100 rows shuffled and scales swizzled, on sm_120 the release's
+layout; experts split across ranks) into what the bake writes for the same plan."""
 
 import pytest
 import torch
@@ -45,30 +45,35 @@ def _release(fmt, g):
     return {"": weight, "_scale": scale}
 
 
-def _vllm_experts(stored, rank):
-    """One rank's ``Inkling2Experts`` as vLLM loads it."""
+def _vllm_experts(stored, rank, sm100=True):
+    """One rank's ``Inkling2Experts`` as vLLM loads it: on sm100 in the TRT-LLM-gen
+    layout, on sm_120 (``sm100`` False) as the release stores it."""
     n = E // WORLD
     sl = slice(rank * n, (rank + 1) * n)
     params = {
-        "w2_weight": vc.shuffle_rows(stored[""][sl]),
-        "w2_weight_scale": vc.swizzle_block_scales(vc.shuffle_rows(stored["_scale"][sl])),
+        "w2_weight": vc.shuffle_rows(stored[""][sl]) if sm100 else stored[""][sl].clone(),
+        "w2_weight_scale": (vc.swizzle_block_scales(vc.shuffle_rows(stored["_scale"][sl])) if sm100
+                            else stored["_scale"][sl].clone()),
     }
     if "_amax" in stored:
         params["w2_weight_amax"] = stored["_amax"][sl]
         params["w2_weight_outer_scale_denominator"] = stored["_outer_scale_denominator"]
     experts = _mod(**params)
     experts.ep_rank, experts.num_experts, experts.ep_size = rank, n, WORLD
+    experts.sm100, experts.humming = sm100, None
     return experts
 
 
-def _whole(tops, layer):
+def _whole(tops, layer, sm100=True):
     """The release-format tensors back from every rank's vLLM layout."""
     parts = [top.model.layers[layer].mlp.experts for top in tops]
-    out = {
-        "": torch.cat([vc.unshuffle_rows(p.w2_weight.data) for p in parts]),
-        "_scale": torch.cat([vc.unshuffle_rows(vc.unswizzle_block_scales(p.w2_weight_scale.data))
-                             for p in parts]),
-    }
+    if sm100:
+        weight = [vc.unshuffle_rows(p.w2_weight.data) for p in parts]
+        scale = [vc.unshuffle_rows(vc.unswizzle_block_scales(p.w2_weight_scale.data)) for p in parts]
+    else:
+        weight = [p.w2_weight.data for p in parts]
+        scale = [p.w2_weight_scale.data for p in parts]
+    out = {"": torch.cat(weight), "_scale": torch.cat(scale)}
     if hasattr(parts[0], "w2_weight_amax"):
         out["_amax"] = torch.cat([p.w2_weight_amax.data for p in parts])
         out["_outer_scale_denominator"] = parts[0].w2_weight_outer_scale_denominator.data
@@ -79,14 +84,15 @@ def _bytes(t):
     return t.view(torch.uint8) if t.element_size() == 1 else t
 
 
+@pytest.mark.parametrize("sm100", [True, False])
 @pytest.mark.parametrize("chunk", [16, 1])
-def test_a_trial_writes_what_the_bake_writes(chunk):
+def test_a_trial_writes_what_the_bake_writes(chunk, sm100):
     g = torch.Generator().manual_seed(0)
     formats = ["nvfp4", "mxfp8"]  # layer 0 NVFP4, layer 1 MXFP8, as layers 0-39 and 40-47
     release = [_release(f, g) for f in formats]
-    tops = [_top([_mod(mlp=_mod(experts=_vllm_experts(s, r))) for s in release]) for r in range(WORLD)]
+    tops = [_top([_mod(mlp=_mod(experts=_vllm_experts(s, r, sm100))) for s in release]) for r in range(WORLD)]
     for layer, stored in enumerate(release):  # the fakes give back the release
-        for k, v in _whole(tops, layer).items():
+        for k, v in _whole(tops, layer, sm100).items():
             assert torch.equal(_bytes(v), _bytes(stored[k])), k
 
     taps = 0.13 + 0.6 * torch.randn(H, 4, generator=g)
@@ -107,7 +113,7 @@ def test_a_trial_writes_what_the_bake_writes(chunk):
         t = {"w" + k: v for k, v in stored.items()}
         group = [e for e in edits if e.logical_name.startswith(f"{PREFIX}.{layer}.")]
         want = codec.encode(rp.apply_tensor_edits(codec.decode(t, keys), group), t, keys)
-        got = _whole(tops, layer)
+        got = _whole(tops, layer, sm100)
         for k in stored:
             assert torch.equal(_bytes(got[k]), _bytes(want["w" + k])), (fmt, k)
         assert not torch.equal(_bytes(got[""]), _bytes(stored[""]))
@@ -115,7 +121,7 @@ def test_a_trial_writes_what_the_bake_writes(chunk):
     # Weight, scales and amax of the NVFP4 layer; weight and scales of the MXFP8 one.
     assert _run(workers, _worker_restore_plan)[0] == 5
     for layer, stored in enumerate(release):
-        for k, v in _whole(tops, layer).items():
+        for k, v in _whole(tops, layer, sm100).items():
             assert torch.equal(_bytes(v), _bytes(stored[k])), k
 
 
@@ -130,3 +136,14 @@ def test_other_quantized_experts_get_no_inkling_codec():
                    w2_weight_scale=torch.zeros(E, H, I // 32, dtype=torch.uint8))
     tgt = type("T", (), {"owner": experts, "param": experts.w2_weight, "transposed": False})()
     assert vc.inkling_expert_codec(tgt) is None
+
+
+def test_humming_repacked_experts_are_refused():
+    # Hopper, or sm_120 with moe_backend "humming": the kernels' own copies replace the
+    # release layout, so an in-place edit could not reach the weights that run.
+    stored = _release("nvfp4", torch.Generator().manual_seed(0))
+    experts = _vllm_experts(stored, 0, sm100=False)
+    experts.humming = object()
+    tgt = type("T", (), {"owner": experts, "param": experts.w2_weight, "transposed": False})()
+    with pytest.raises(RuntimeError, match="Humming"):
+        vc.inkling_expert_codec(tgt)
