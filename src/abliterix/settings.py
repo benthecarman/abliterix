@@ -492,6 +492,19 @@ class ModelConfig(BaseModel):
         ),
     )
 
+    vllm_async_scheduling: bool | None = Field(
+        default=None,
+        description=(
+            "Pass-through for vLLM's ``async_scheduling`` on the search "
+            "engine. None (default) leaves vLLM's choice. False schedules "
+            "each step after the last one's outputs are in, so a batch is "
+            "split the same way every time: on Inkling 2 Mini (sm_120) the "
+            "fixed-continuation damage score of the unedited model moved "
+            "between repeats by up to 0.014 nats/token with it on and by "
+            "0.0005 with it off."
+        ),
+    )
+
     vllm_hidden_state_capture: Literal["speculative", "aux_layers"] = Field(
         default="speculative",
         description=(

@@ -249,6 +249,7 @@ def test_build_llm_kwargs_default_recipe():
     # engine startup, so the auto/default path must keep it off.
     assert kwargs["enable_return_routed_experts"] is False
     assert kwargs["enable_expert_parallel"] is False
+    assert "async_scheduling" not in kwargs  # vLLM's own choice unless set
 
 
 def test_build_llm_kwargs_auto_enables_expert_parallel_for_moe():
@@ -555,3 +556,18 @@ def test_failed_prefix_cache_reset_after_an_edit_raises():
         gen.apply_plan([])
     with pytest.raises(RuntimeError, match="prefix cache"):
         gen.restore_plan_edits()
+
+
+def test_build_llm_kwargs_async_scheduling_can_be_turned_off():
+    """A recipe can turn vLLM's async scheduling off: Inkling 2 Mini's damage
+    score repeats with it off and drifts between repeats with it on."""
+    cfg = _make_config(vllm_async_scheduling=False)
+    with patch("abliterix.core.vllm_backend.torch.cuda.device_count", return_value=1):
+        kwargs = _build_llm_kwargs(
+            cfg,
+            model_arch="LlamaForCausalLM",
+            is_fp8=False,
+            kv_cache_dtype=None,
+            lora_max_rank=1,
+        )
+    assert kwargs["async_scheduling"] is False

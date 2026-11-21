@@ -412,6 +412,8 @@ def _build_llm_kwargs(
 
     if config.model.max_model_len is not None:
         kwargs["max_model_len"] = config.model.max_model_len
+    if config.model.vllm_async_scheduling is not None:
+        kwargs["async_scheduling"] = config.model.vllm_async_scheduling
     if config.model.max_num_seqs is not None:
         kwargs["max_num_seqs"] = config.model.max_num_seqs
     if config.model.hf_overrides:
