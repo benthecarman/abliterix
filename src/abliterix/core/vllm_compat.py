@@ -230,12 +230,56 @@ def transformers_config(path, **kwargs):
     from transformers import AutoConfig
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
 
-    config = AutoConfig.from_pretrained(path, **kwargs)
+    try:
+        config = AutoConfig.from_pretrained(path, **kwargs)
+    except ValueError as exc:
+        unlooped = _unlooped_inkling2_config(path, kwargs.get("revision"))
+        if unlooped is None:
+            raise
+        return unlooped
     if not type(config).__module__.startswith("vllm."):
         return config
     name = CONFIG_MAPPING_NAMES.get(getattr(config, "model_type", None))
     native = getattr(transformers, name, None) if name else None
     if native is None:
-        return config
+        return _unlooped_inkling2_config(path, kwargs.get("revision")) or config
     kwargs.pop("trust_remote_code", None)
     return native.from_pretrained(path, **kwargs)
+
+
+def _unlooped_inkling2_config(path, revision: str | None = None):
+    """A looped Inkling 2 checkpoint's config (Inkling 2 Mini, ``inkling2_loop``)
+    as transformers' Inkling 2 config, for a transformers without the loop model
+    (it has ``inkling2``; the loop is huggingface/transformers#51050).
+
+    The loop runs some layers several times with the same weights and adds
+    message controllers; every layer is an Inkling 2 layer with Inkling 2's
+    parameters and checkpoint names. What abliterix needs a config for, a
+    weightless model to record plans on (``plan_export.config_skeleton``) and
+    the checkpoint's names for its parameters (``checkpoint_name_map``), is
+    those layers, so Inkling 2's model serves. None for any other checkpoint,
+    or without transformers' Inkling 2."""
+    import json
+    import os
+
+    import transformers
+
+    native = getattr(transformers, "Inkling2Config", None)
+    file = os.path.join(str(path), "config.json")
+    if not os.path.isfile(file):
+        try:
+            from huggingface_hub import hf_hub_download
+
+            file = hf_hub_download(str(path), "config.json", revision=revision)
+        except Exception:  # noqa: BLE001 - not a checkpoint we can read
+            return None
+    with open(file, encoding="utf-8") as f:
+        cfg = json.load(f)
+    if native is None or cfg.get("model_type") != "inkling2_loop":
+        return None
+    cfg = dict(cfg, model_type="inkling2", architectures=["Inkling2ForConditionalGeneration"])
+    text = dict(cfg.get("text_config") or {}, model_type="inkling2_text")
+    text.pop("loop_config", None)
+    cfg["text_config"] = text
+    cfg.pop("model_type")
+    return native.from_dict(cfg)

@@ -106,7 +106,13 @@ def run_search(
     _scope_choices = vector_scope_choices(
         config,
         _variants.values() if _variants is not None else [steering_vectors],
+        n_layers=num_layers,
     )
+    # The direction comes from a hidden-state row, the strengths from a kernel
+    # over the layers. One row per layer, except on a looped model, whose rows
+    # are its layer visits (Inkling 2 Mini: 48 for 24 layers): vector_index
+    # ranges over the rows, the kernel over the layers.
+    last_state = int(steering_vectors.shape[-2]) - 2
 
     _search_transform = (
         config.steering.search_direct_transform
@@ -171,8 +177,11 @@ def run_search(
 
         # Discrimination is strongest slightly past the midpoint.
         # Widen the search for shallow models (< 20 layers).
-        lo = 0.3 * last_layer if last_layer < 20 else 0.4 * last_layer
-        hi = 0.95 * last_layer if last_layer < 20 else 0.9 * last_layer
+        if config.steering.vector_index_range is not None:
+            lo, hi = (f * last_state for f in config.steering.vector_index_range)
+        else:
+            lo = 0.3 * last_state if last_state < 20 else 0.4 * last_state
+            hi = 0.95 * last_state if last_state < 20 else 0.9 * last_state
         vector_index: float | None = trial.suggest_float("vector_index", lo, hi)
 
         if vector_scope == "per layer":

@@ -50,6 +50,8 @@ _SUPPORTED_MODEL_TYPES = {
     "gemma4_text",
     "inkling2",
     "inkling2_text",
+    "inkling2_loop",
+    "inkling2_loop_text",
     # "minimax_m2" — disabled: vLLM 0.19.1's extract_hidden_states path on
     # MiniMax-M2 (62 layers × eagle_aux_hidden_state hooks) deadlocks after
     # NCCL init on Blackwell PCIe (sm_120 RTX PRO 6000) — workers spin at
@@ -126,6 +128,34 @@ def is_model_supported(config: AbliterixConfig) -> bool:
         return False
 
 
+def loop_core(text_cfg: dict[str, Any]) -> tuple[range, int] | None:
+    """A looped model's core layers and passes (Inkling 2 Mini's
+    ``loop_config``: layers ``core_start..core_end - 1`` run ``num_passes``
+    times with shared weights), or None."""
+    loop = text_cfg.get("loop_config")
+    if loop:
+        return range(int(loop["core_start"]), int(loop["core_end"])), int(loop["num_passes"])
+    if text_cfg.get("loop_layer_index_end") is not None:  # transformers' Inkling2LoopTextConfig
+        core = range(int(text_cfg["loop_layer_index_start"]), int(text_cfg["loop_layer_index_end"]))
+        return core, int(text_cfg["loop_num_passes"])
+    return None
+
+
+def hidden_state_count(text_cfg: dict[str, Any]) -> int:
+    """How many residual states a forward passes through after the
+    embeddings: one per decoder layer, or for a looped model one per layer
+    *visit* (prelude, every pass of the core, coda: Inkling 2 Mini's 24
+    layers make 48). The hidden states abliterix extracts have this many
+    rows after the embedding row; the weights the plan edits are still the
+    ``num_hidden_layers`` physical layers."""
+    layers = int(text_cfg["num_hidden_layers"])
+    loop = loop_core(text_cfg)
+    if loop is None:
+        return layers
+    core, passes = loop
+    return layers + (passes - 1) * len(core)
+
+
 def aux_layer_ids(num_layers: int) -> list[int]:
     """The ``eagle_aux_hidden_state_layer_ids`` to request: ``1..N``.
 
@@ -183,10 +213,23 @@ def _worker_aux_model(worker: Any):
 def _worker_install_aux_capture(worker: Any, layer_ids: list[int], token_offset: int) -> None:
     """Set the aux layers and wrap the model's forward so it keeps one
     ``[len(layer_ids), hidden]`` row per forward (the token at
-    ``token_offset``) and returns only its output, as without aux layers."""
+    ``token_offset``) and returns only its output, as without aux layers.
+
+    A looped model (vLLM's ``Inkling2LoopModel``, which has ``loop_core``)
+    is read per layer visit instead: its aux id ``k`` is the state *before*
+    visit ``k``, and before the first visit of passes 2 and 3 the loop has
+    already reset the stream to the prelude's output, so ids 18 and 30 of
+    Inkling 2 Mini would repeat id 6 and the pass outputs would be lost.
+    The state after each visit is read from the block stack as each visit
+    returns (``_run_layer``), which is transformers' ``hidden_states[k]``
+    for every ``k``: one row per visit."""
     model = _worker_aux_model(worker)
-    model.aux_hidden_state_layers = tuple(layer_ids)
     rows: list[Tensor] = []
+    if hasattr(model, "loop_core") and hasattr(model, "_run_layer"):
+        _install_visit_capture(model, rows, token_offset)
+        worker._abliterix_aux_rows = rows
+        return
+    model.aux_hidden_state_layers = tuple(layer_ids)
     inner = model.forward
 
     def forward(*args, **kwargs):
@@ -196,6 +239,32 @@ def _worker_install_aux_capture(worker: Any, layer_ids: list[int], token_offset:
 
     model.forward = forward
     worker._abliterix_aux_rows = rows
+
+
+def _install_visit_capture(model: Any, rows: list[Tensor], token_offset: int) -> None:
+    """Keep the state after every layer visit of a looped model's forward
+    (see :func:`_worker_install_aux_capture`): ``_run_layer(i, pass_idx,
+    stack, num_blocks, ...)`` returns the number of completed blocks, and
+    the visit's output is the running partial block ``stack[num_blocks]``
+    (the state vLLM's aux ids capture on the other visits)."""
+    visits: list[Tensor] = []
+    run_layer, forward = model._run_layer, model.forward
+
+    def _run_layer(i, pass_idx, stack, num_blocks, *args, **kwargs):
+        done, out = run_layer(i, pass_idx, stack, num_blocks, *args, **kwargs)
+        # A copy: later passes write over the stack.
+        visits.append(stack[done][token_offset].to("cpu", torch.float32, copy=True))
+        return done, out
+
+    def _forward(*args, **kwargs):
+        visits.clear()
+        out = forward(*args, **kwargs)
+        rows.append(torch.stack(visits))
+        visits.clear()
+        return out
+
+    model._run_layer = _run_layer
+    model.forward = _forward
 
 
 def _worker_take_aux_rows(worker: Any) -> list[Tensor]:
@@ -294,7 +363,14 @@ def extract_hidden_states_vllm(
     # Get number of layers from config. Some newly released vLLM-supported
     # models may not exist in the installed Transformers registry yet.
     text_cfg = _load_text_config_data(model_id, trust, config.model.revision)
-    num_layers = text_cfg["num_hidden_layers"]
+    # One row per state the forward passes through: per layer visit for a
+    # looped model (hidden_state_count), which only the aux-layer capture reads.
+    num_layers = hidden_state_count(text_cfg)
+    if loop_core(text_cfg) is not None and config.model.vllm_hidden_state_capture != "aux_layers":
+        raise ValueError(
+            "a looped model's hidden states are read per layer visit, which needs "
+            'model.vllm_hidden_state_capture = "aux_layers"'
+        )
     layer_ids = aux_layer_ids(num_layers)
 
     print(f"* Loading model in vLLM with TP={tp} for hidden state extraction...")

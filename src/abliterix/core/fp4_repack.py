@@ -455,6 +455,15 @@ def record_steering_plan(
 
     edits: list[TensorEdit] = []
     n_layers = len(engine.transformer_layers)
+    if global_vector is None and steering_vectors.shape[-2] != n_layers + 1:
+        # Per-layer vectors pair layer i with state row i + 1; a looped model's
+        # rows are its layer visits (more than its layers), so only a global
+        # direction maps onto its layers.
+        raise ValueError(
+            f"{steering_vectors.shape[-2] - 1} hidden-state rows for {n_layers} "
+            "layers (a looped model's visits): per-layer vectors do not map onto "
+            "the layers; use a global direction"
+        )
 
     # --- Direct (per steerable Linear module) ---
     for layer_idx in range(n_layers):
@@ -708,6 +717,13 @@ def record_steering_plan_from_trial(
     global_vector = resolve_global_vector(steering_vectors, vector_index)
     discriminative_layers = None
     if config.steering.discriminative_layer_selection:
+        n_layers = len(engine.transformer_layers)
+        if steering_vectors.shape[-2] != n_layers + 1:
+            raise ValueError(
+                "discriminative_layer_selection reads one hidden-state row per "
+                f"layer; there are {steering_vectors.shape[-2] - 1} rows for "
+                f"{n_layers} layers (a looped model's visits)"
+            )
         discriminative_layers = _detect_discriminative_layers(
             steering_vectors, benign_states, target_states
         )

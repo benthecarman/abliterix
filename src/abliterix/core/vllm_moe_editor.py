@@ -618,7 +618,9 @@ def _worker_routing_counter(worker: Any, command: str):
     raise ValueError(f"unknown routing counter command {command!r}")
 
 
-def merge_rank_routing(per_rank: list[dict | None], expected_tokens: int) -> dict | None:
+def merge_rank_routing(
+    per_rank: list[dict | None], expected_tokens: int, visits: dict[int, int] | None = None
+) -> dict | None:
     """One count from every rank's, or None when they do not add up to the
     ``expected_tokens`` of the prompts on every layer.
 
@@ -626,21 +628,28 @@ def merge_rank_routing(per_rank: list[dict | None], expected_tokens: int) -> dic
     all-gathered under Inkling 2's sequence parallelism): every rank then
     counted ``expected_tokens`` per layer and rank 0's count is the count.
     Ranks that each saw a shard of the tokens add up to ``expected_tokens``:
-    their counts are summed."""
+    their counts are summed.
+
+    ``visits`` gives the layers a forward runs more than once (a looped
+    model's core layers: Inkling 2 Mini runs layers 6-17 three times): their
+    hooks see every token once per visit, and their counts pool the visits,
+    as the layer's weights serve all of them."""
+    visits = visits or {}
     ranks = [r for r in per_rank if r is not None]
     if not ranks or not ranks[0]["tokens"]:
         return None
     layers = set(ranks[0]["tokens"])
     if any(set(r["tokens"]) != layers for r in ranks):
         return None
-    if all(r["tokens"][i] == expected_tokens for r in ranks for i in layers):
+    expected = {i: expected_tokens * visits.get(i, 1) for i in layers}
+    if all(r["tokens"][i] == expected[i] for r in ranks for i in layers):
         return ranks[0]
-    if not all(sum(r["tokens"][i] for r in ranks) == expected_tokens for i in layers):
+    if not all(sum(r["tokens"][i] for r in ranks) == expected[i] for i in layers):
         return None
     counts = {
         i: [sum(col) for col in zip(*(r["counts"][i] for r in ranks))] for i in layers
     }
-    return {"counts": counts, "tokens": {i: expected_tokens for i in layers}}
+    return {"counts": counts, "tokens": expected}
 
 
 def risk_scores(
@@ -671,6 +680,16 @@ def _worker_gate_sizes(worker: Any) -> dict[int, int]:
     return {idx: int(gate.weight.shape[0]) for idx, _, gate in _worker_find_moe_gates(worker)}
 
 
+def _worker_layer_visits(worker: Any) -> dict[int, int]:
+    """How many times a forward runs each MoE layer: once, or once per loop
+    pass for a looped model's core layers (vLLM's ``Inkling2MoE`` keeps one
+    routing capture per pass)."""
+    return {
+        idx: max(1, len(getattr(moe, "routing_captures", None) or ()))
+        for idx, moe, _ in _worker_find_moe_gates(worker)
+    }
+
+
 def profile_safety_experts_vllm_hooks(
     llm: "LLM",
     benign_msgs: list,
@@ -693,6 +712,7 @@ def profile_safety_experts_vllm_hooks(
     if not hooked or not hooked[0]:
         return {}
     n_experts = rpc(_worker_gate_sizes)[0]
+    visits = rpc(_worker_layer_visits)[0]
     params = SamplingParams(temperature=0.0, max_tokens=1)
 
     def count(msgs: list) -> dict | None:
@@ -702,7 +722,7 @@ def profile_safety_experts_vllm_hooks(
         finally:
             per_rank = rpc(_worker_routing_counter, args=("stop",))
         expected = sum(len(o.prompt_token_ids) for o in outs)
-        merged = merge_rank_routing(per_rank, expected)
+        merged = merge_rank_routing(per_rank, expected, visits)
         if merged is None:
             seen = sorted({n for r in per_rank if r for n in r["tokens"].values()})
             print(

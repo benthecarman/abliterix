@@ -797,6 +797,18 @@ class SteeringConfig(BaseModel):
         ),
     )
 
+    vector_index_range: tuple[float, float] | None = Field(
+        default=None,
+        description=(
+            "Where the global direction is taken from, as fractions of the last "
+            "hidden-state row the search may pick (``vector_index`` from "
+            "``lo * last`` to ``hi * last``; row ``vector_index + 1``). Unset: 0.4-0.9 "
+            "(0.3-0.95 under 20 rows). The rows are the layers, or a looped "
+            "model's layer visits (Inkling 2 Mini: 48), while the strengths stay "
+            "per layer."
+        ),
+    )
+
     fixed_vector_scope: Literal["global", "per layer"] | None = Field(
         default=None,
         description=(

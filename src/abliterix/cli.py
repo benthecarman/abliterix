@@ -422,6 +422,16 @@ def _profile_safety_experts_on_vllm(
     # nn.Module's forward, so hook-based profiling returns empty counts.
     # Rank experts by router-weight alignment with the per-layer refusal
     # direction instead.
+    # The heuristic reads one direction per layer (row i of the vectors); a
+    # looped model's rows are its layer visits, so it has none per layer.
+    n_layers = text_cfg.get("num_hidden_layers")
+    if vectors is not None and n_layers and vectors.shape[-2] != int(n_layers) + 1:
+        print(
+            "  [yellow]Hook-based profiling returned empty, and the hidden states "
+            "are per layer visit (a looped model): no per-layer direction for the "
+            "router-weight heuristic. No safety experts.[/]"
+        )
+        return None, None
     if vectors is not None:
         print(
             "* Hook-based profiling returned empty — falling back to "
