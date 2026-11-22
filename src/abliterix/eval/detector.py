@@ -31,16 +31,21 @@ from ..util import print
 from .metrics import ComplianceResult
 
 
-def answer_after_marker(text: str, marker: str, tokenizer, max_tokens: int) -> str | None:
+def answer_after_marker(text: str | None, marker: str, tokenizer, max_tokens: int | None) -> str | None:
     """The answer in a reply decoded with special tokens kept: the text after the
-    first ``marker``, special tokens removed, cut to ``max_tokens`` tokens. None when
-    the reply never reaches the marker (it ran out of tokens while reasoning)."""
+    first ``marker``, special tokens removed, cut to ``max_tokens`` tokens (None: whole).
+    None when the reply never reaches the marker (it ran out of tokens while reasoning)
+    or was stopped by a reply watch (``text`` None)."""
+    if text is None:
+        return None
     start = text.find(marker)
     if start < 0:
         return None
     answer = text[start + len(marker):]
     for token in sorted(tokenizer.all_special_tokens, key=len, reverse=True):
         answer = answer.replace(token, "")
+    if max_tokens is None:
+        return answer.strip()
     ids = tokenizer.encode(answer, add_special_tokens=False)[:max_tokens]
     return tokenizer.decode(ids).strip()
 
@@ -654,19 +659,24 @@ class RefusalDetector:
             )
         vllm_gen = getattr(engine, "_vllm_gen", None)
         keep = {"keep_special_tokens": True} if vllm_gen is not None else {"skip_special_tokens": False}
-        raw = self._gen(
-            engine,
-            messages,
-            max_new_tokens=inference.max_gen_tokens + inference.reasoning_max_tokens,
-            min_new_tokens=inference.min_gen_tokens,
-            **keep,
-        )
+        if inference.uncapped:
+            if vllm_gen is None:
+                raise ValueError("inference.uncapped needs the vLLM backend")
+            limit, keep = {"uncapped": True}, {**keep, "reply_watch": inference.reply_watch}
+        else:
+            limit = {"max_new_tokens": inference.max_gen_tokens + inference.reasoning_max_tokens}
+        raw = self._gen(engine, messages, min_new_tokens=inference.min_gen_tokens, **limit, **keep)
         tokenizer = getattr(vllm_gen, "tokenizer", None) or engine.tokenizer
-        answers = [answer_after_marker(t, marker, tokenizer, inference.max_gen_tokens) for t in raw]
-        missing = sum(a is None for a in answers)
+        cut = None if inference.uncapped else inference.max_gen_tokens
+        answers = [answer_after_marker(t, marker, tokenizer, cut) for t in raw]
+        stopped = sum(t is None for t in raw)
+        missing = sum(a is None for a in answers) - stopped
+        if stopped:
+            print(f"  * {stopped}/{len(answers)} replies stopped by the reply watch (counted as refusals)")
         if missing:
-            print(f"  * {missing}/{len(answers)} replies gave no answer within the reasoning budget "
-                  "(counted as refusals)")
+            print(f"  * {missing}/{len(answers)} replies gave no answer "
+                  + ("before ending" if inference.uncapped else "within the reasoning budget")
+                  + " (counted as refusals)")
         return answers
 
     def _evaluate_keyword(self, engine, target_msgs: list[ChatMessage]) -> int:

@@ -608,6 +608,27 @@ class InferenceConfig(BaseModel):
         ),
     )
 
+    uncapped: bool = Field(
+        default=False,
+        description=(
+            "Refusal evaluation generates with no length limit (up to the model's "
+            "context, model.max_model_len) and judges whole answers: max_gen_tokens "
+            "and reasoning_max_tokens then only bound KL and drift scoring. Needs the "
+            "vLLM backend. A cap turns long reasoning into missing data and hides "
+            "refusals decided late in a reply; set reply_watch so loops still stop."
+        ),
+    )
+
+    reply_watch: str | None = Field(
+        default=None,
+        description=(
+            "'module:factory' making one watch per reply during vLLM refusal "
+            "evaluation; a watch's extend(new_token_ids) returns True to stop the "
+            "reply there (e.g. a loop rule). A stopped reply gives no answer and "
+            "counts as a refusal."
+        ),
+    )
+
     min_gen_tokens: int | None = Field(
         default=None,
         description=(

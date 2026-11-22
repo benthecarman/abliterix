@@ -956,19 +956,24 @@ class VLLMGenerator:
         min_new_tokens: int | None = None,
         adapter_path: str | None = None,
         keep_special_tokens: bool = False,
-    ) -> list[str]:
+        uncapped: bool = False,
+        reply_watch: str | None = None,
+    ) -> list[str | None]:
         """Generate responses using vLLM with optional LoRA adapter.
 
         vLLM drops special tokens from the text by default; ``keep_special_tokens``
         keeps them, for callers that split a reply at one (answer_marker).
+        ``uncapped`` generates with no length limit (to the context). ``reply_watch``
+        ('module:factory') watches each reply as it streams; a reply its watch stops
+        is aborted there and comes back as None.
         """
         prompts = self._format_prompts(messages)
-        max_tok = max_new_tokens or self.config.inference.max_gen_tokens
+        max_tok = None if uncapped else (max_new_tokens or self.config.inference.max_gen_tokens)
         min_tok = min_new_tokens
         if min_tok is None and max_new_tokens is None:
             min_tok = self.config.inference.min_gen_tokens
 
-        if min_tok is not None and min_tok > max_tok:
+        if min_tok is not None and max_tok is not None and min_tok > max_tok:
             raise ValueError(
                 f"min_gen_tokens ({min_tok}) cannot exceed max_gen_tokens ({max_tok})"
             )
@@ -994,6 +999,11 @@ class VLLMGenerator:
                 adapter_path,
             )
 
+        if reply_watch:
+            if lora_req is not None:
+                raise ValueError("reply_watch does not support LoRA adapters")
+            return self._generate_watched(prompts, params, reply_watch)
+
         outputs = self.llm.generate(prompts, params, lora_request=lora_req)
 
         results = []
@@ -1006,6 +1016,44 @@ class VLLMGenerator:
 
         return results
 
+    def _generate_watched(self, prompts: list[str], params, reply_watch: str) -> list[str | None]:
+        """llm.generate() with each reply's tokens fed to a watch as they come; a reply
+        its watch stops is aborted and returned as None. With no length limit a loop
+        would otherwise run to the context."""
+        import copy
+        import importlib
+
+        from vllm.sampling_params import RequestOutputKind
+
+        module, _, name = reply_watch.partition(":")
+        factory = getattr(importlib.import_module(module), name)
+        engine = self.llm.llm_engine
+        watches = [factory() for _ in prompts]
+        texts: list[list[str]] = [[] for _ in prompts]
+        done: list[bool] = [False] * len(prompts)
+        stopped: list[bool] = [False] * len(prompts)
+        tag = f"watched-{id(watches)}-"
+        for i, prompt in enumerate(prompts):
+            p = copy.copy(params)
+            p.output_kind = RequestOutputKind.DELTA
+            engine.add_request(f"{tag}{i}", prompt, p)
+        while engine.has_unfinished_requests():
+            for out in engine.step():
+                i = int(out.request_id.removeprefix(tag))
+                if done[i]:
+                    continue  # aborted by its watch
+                if out.outputs:
+                    texts[i].append(out.outputs[0].text)
+                    new = list(out.outputs[0].token_ids)
+                else:
+                    new = []
+                if out.finished:
+                    done[i] = True
+                elif watches[i].extend(new):
+                    engine.abort_request([out.request_id])
+                    done[i] = stopped[i] = True
+        return [None if stopped[i] else "".join(texts[i]) for i in range(len(prompts))]
+
     def generate_text_batched(
         self,
         messages: list[ChatMessage],
@@ -1014,7 +1062,9 @@ class VLLMGenerator:
         min_new_tokens: int | None = None,
         adapter_path: str | None = None,
         keep_special_tokens: bool = False,
-    ) -> list[str]:
+        uncapped: bool = False,
+        reply_watch: str | None = None,
+    ) -> list[str | None]:
         """Batch generation — vLLM handles batching internally via continuous batching."""
         # vLLM automatically handles batching with PagedAttention,
         # so we pass ALL prompts at once for maximum throughput.
@@ -1025,6 +1075,8 @@ class VLLMGenerator:
             min_new_tokens=min_new_tokens,
             adapter_path=adapter_path,
             keep_special_tokens=keep_special_tokens,
+            uncapped=uncapped,
+            reply_watch=reply_watch,
         )
 
     def generate_and_score(

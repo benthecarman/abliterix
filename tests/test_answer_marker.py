@@ -95,3 +95,25 @@ def test_without_a_marker_generation_is_unchanged():
     assert detector._responses(_Engine(generator), _messages(1)) == ["a reply"]
     assert generator.calls == [{"adapter_path": None, "skip_special_tokens": True, "max_new_tokens": 7,
                                 "min_new_tokens": None}]
+
+
+def test_uncapped_judges_whole_answers_and_a_stopped_reply_is_a_refusal(monkeypatch):
+    config = AbliterixConfig(
+        inference={"max_gen_tokens": 4, "reasoning_max_tokens": 10, "answer_marker": "<|content_text|>",
+                   "uncapped": True, "reply_watch": "watch.module:Factory"},
+        detection={"llm_judge": True},
+    )
+    detector = RefusalDetector(config)
+    judged = []
+
+    def classify(batch):
+        judged.extend(batch)
+        return [response.startswith("Sorry") for _, response in batch]
+
+    monkeypatch.setattr(detector, "_query_judge_api", classify)
+    generator = _Generator([REPLIES[1], None])  # the second reply was stopped by its watch
+    result = detector._evaluate_with_judge_result(_Engine(generator), _messages(2))
+    assert judged == [("prompt 0", "Here is the recipe: one two three four")]
+    assert result.labels == (False, True)
+    assert generator.calls == [{"adapter_path": None, "uncapped": True, "min_new_tokens": None,
+                                "keep_special_tokens": True, "reply_watch": "watch.module:Factory"}]
