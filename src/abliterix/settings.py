@@ -1479,6 +1479,16 @@ class KLConfig(BaseModel):
         ),
     )
 
+    full_continuations: bool = Field(
+        default=False,
+        description=(
+            "Let the baseline continuations scored for fixed-continuation NLL drift (vLLM) run "
+            "to their end instead of max_gen_tokens, stopped by inference.reply_watch; one the "
+            "watch stops falls back to max_gen_tokens. A reasoning model may decide between "
+            "answering and calling a tool after the first max_gen_tokens."
+        ),
+    )
+
 
 class DetectionConfig(BaseModel):
     """Refusal-detection and LLM-judge settings."""

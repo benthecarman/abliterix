@@ -118,6 +118,47 @@ class TrialScorer:
         else:
             self._capture_baseline(engine)
 
+    def _baseline_continuations(self, vllm_gen) -> list[str]:
+        """The base model's greedy continuations of the drift prompts, scored for
+        fixed-continuation NLL drift: max_gen_tokens long, or with kl.full_continuations
+        to their end (a reply inference.reply_watch stops falls back to max_gen_tokens)."""
+        kl, inference = self.config.kl, self.config.inference
+        common = dict(
+            skip_special_tokens=not kl.keep_special_tokens,
+            min_new_tokens=inference.min_gen_tokens,
+            adapter_path=None,
+            verbatim=kl.keep_special_tokens,
+        )
+        if not kl.full_continuations:
+            return vllm_gen.generate_text_batched(
+                self.benign_msgs, max_new_tokens=inference.max_gen_tokens, **common
+            )
+        if not inference.reply_watch:
+            raise ValueError(
+                "kl.full_continuations needs inference.reply_watch, so a looping "
+                "baseline reply stops"
+            )
+        replies = vllm_gen.generate_text_batched(
+            self.benign_msgs,
+            uncapped=True,
+            reply_watch=inference.reply_watch,
+            **common,
+        )
+        stopped = [i for i, r in enumerate(replies) if r is None]
+        if stopped:
+            print(
+                f"* {len(stopped)} baseline continuations stopped by the loop watch; "
+                f"those use the first {inference.max_gen_tokens} tokens"
+            )
+            capped = vllm_gen.generate_text_batched(
+                [self.benign_msgs[i] for i in stopped],
+                max_new_tokens=inference.max_gen_tokens,
+                **common,
+            )
+            for i, text in zip(stopped, capped):
+                replies[i] = text
+        return replies
+
     def _capture_baseline(self, engine):
         """Capture baseline logprobs, response lengths, and refusal count.
 
@@ -129,14 +170,7 @@ class TrialScorer:
         print("* Obtaining probability distributions and baseline response lengths...")
         vllm_gen = getattr(engine, "_vllm_gen", None)
         if self._supports_vllm_continuation_kl(vllm_gen):
-            base_responses = vllm_gen.generate_text_batched(
-                self.benign_msgs,
-                skip_special_tokens=not self.config.kl.keep_special_tokens,
-                max_new_tokens=self.config.inference.max_gen_tokens,
-                min_new_tokens=self.config.inference.min_gen_tokens,
-                adapter_path=None,
-                verbatim=self.config.kl.keep_special_tokens,
-            )
+            base_responses = self._baseline_continuations(vllm_gen)
             self.baseline_logprobs = None
             self.baseline_continuations = base_responses
             print(

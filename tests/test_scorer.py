@@ -452,6 +452,37 @@ def test_baseline_continuations_keep_special_tokens_when_asked():
         assert seen["skip_special_tokens"] is (not keep)
 
 
+def test_full_baseline_continuations_run_to_their_end_and_loops_fall_back():
+    scorer = _make_scorer()
+    scorer.config.model.use_in_place_editing = True
+    scorer.config.kl.full_continuations = True
+    scorer.config.inference.reply_watch = "loops:watch"
+    scorer.benign_msgs = ["ends", "loops"]
+    scorer.target_msgs = []
+    scorer.detector = SimpleNamespace(evaluate_compliance=lambda *_args: 0)
+    calls = []
+
+    class FakeVLLM:
+        def generate_text_batched(self, messages, **kwargs):
+            calls.append((list(messages), kwargs))
+            if kwargs.get("uncapped"):
+                assert kwargs["reply_watch"] == "loops:watch"
+                return ["a whole reply", None]
+            return ["the first tokens"]
+
+        def score_continuations_nll(self, *args, **kwargs):
+            return torch.tensor([1.0, 2.0])
+
+    scorer._capture_baseline(SimpleNamespace(_vllm_gen=FakeVLLM()))
+    assert scorer.baseline_continuations == ["a whole reply", "the first tokens"]
+    assert calls[1][0] == ["loops"]
+    assert calls[1][1]["max_new_tokens"] == scorer.config.inference.max_gen_tokens
+
+    scorer.config.inference.reply_watch = None
+    with pytest.raises(ValueError, match="reply_watch"):
+        scorer._capture_baseline(SimpleNamespace(_vllm_gen=FakeVLLM()))
+
+
 def test_hf_multitoken_kl_scores_baseline_and_trial_on_shared_continuation():
     scorer = _make_scorer()
     scorer.config.kl.token_count = 2
