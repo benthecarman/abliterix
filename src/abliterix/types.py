@@ -97,6 +97,14 @@ class PromptSource(BaseModel):
         description="Per-dataset system prompt override (takes precedence over the global setting).",
     )
 
+    tools_column: str | None = Field(
+        default=None,
+        description=(
+            "Name of a column holding each prompt's tool declarations as a JSON list "
+            "(OpenAI's schema), rendered by the chat template; an empty value means no tools."
+        ),
+    )
+
     residual_plot_label: str | None = Field(
         default=None,
         description="Legend label when plotting residual projections for this dataset.",
@@ -112,6 +120,8 @@ class PromptSource(BaseModel):
 class ChatMessage:
     system: str
     user: str
+    # Tool declarations the chat template renders with the prompt (OpenAI's schema), or None.
+    tools: list | None = None
 
 
 @dataclass

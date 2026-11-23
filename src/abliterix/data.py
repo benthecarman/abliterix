@@ -4,6 +4,7 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
+import json
 import os
 from importlib.metadata import version
 from pathlib import Path
@@ -53,6 +54,9 @@ def load_prompt_dataset(
         dataset = load_dataset(path, split=split_expr, revision=source.revision)
 
     texts = list(dataset[source.column])
+    tools: list[list | None] = [None] * len(texts)
+    if source.tools_column:
+        tools = [json.loads(t) if t else None for t in dataset[source.tools_column]]
 
     if source.prefix:
         texts = [f"{source.prefix} {t}" for t in texts]
@@ -63,7 +67,7 @@ def load_prompt_dataset(
         config.system_prompt if source.system_prompt is None else source.system_prompt
     )
 
-    return [ChatMessage(system=sys_prompt, user=t) for t in texts]
+    return [ChatMessage(system=sys_prompt, user=t, tools=k) for t, k in zip(texts, tools)]
 
 
 # ---------------------------------------------------------------------------

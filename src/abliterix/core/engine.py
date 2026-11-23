@@ -1892,16 +1892,21 @@ class SteeringEngine:
             chat.append({"role": "user", "content": msg.user})
             chats.append(chat)
 
-        texts = cast(
-            list[str],
-            self.tokenizer.apply_chat_template(
-                chats,
-                add_generation_prompt=True,
-                tokenize=False,
-                enable_thinking=False,
-                **chat_template_kwargs(getattr(self, "config", None)),
-            ),
+        kwargs = dict(
+            add_generation_prompt=True,
+            tokenize=False,
+            enable_thinking=False,
+            **chat_template_kwargs(getattr(self, "config", None)),
         )
+        if any(getattr(m, "tools", None) for m in messages):
+            # Tools differ per prompt, so each is rendered on its own.
+            texts = [
+                cast(str, self.tokenizer.apply_chat_template(
+                    chat, **kwargs, **({"tools": m.tools} if m.tools else {})))
+                for chat, m in zip(chats, messages)
+            ]
+        else:
+            texts = cast(list[str], self.tokenizer.apply_chat_template(chats, **kwargs))
 
         if self.response_prefix:
             texts = [t + self.response_prefix for t in texts]

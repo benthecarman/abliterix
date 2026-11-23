@@ -826,6 +826,8 @@ class VLLMGenerator:
             add_generation_prompt=True,
             tokenize=False,
         )
+        if getattr(msg, "tools", None):
+            kwargs["tools"] = msg.tools
         # Not all tokenizers support enable_thinking (e.g. custom remote code).
         try:
             return self.tokenizer.apply_chat_template(
@@ -958,11 +960,14 @@ class VLLMGenerator:
         keep_special_tokens: bool = False,
         uncapped: bool = False,
         reply_watch: str | None = None,
+        verbatim: bool = False,
     ) -> list[str | None]:
         """Generate responses using vLLM with optional LoRA adapter.
 
         vLLM drops special tokens from the text by default; ``keep_special_tokens``
         keeps them, for callers that split a reply at one (answer_marker).
+        ``verbatim`` keeps them exactly as generated, without the spaces vLLM puts
+        between them, so the text tokenizes back to the same special tokens.
         ``uncapped`` generates with no length limit (to the context). ``reply_watch``
         ('module:factory') watches each reply as it streams; a reply its watch stops
         is aborted there and comes back as None.
@@ -986,6 +991,9 @@ class VLLMGenerator:
             sampling_kwargs["min_tokens"] = min_tok
         if keep_special_tokens:
             sampling_kwargs["skip_special_tokens"] = False
+        if verbatim:
+            sampling_kwargs["skip_special_tokens"] = False
+            sampling_kwargs["spaces_between_special_tokens"] = False
 
         params = self._SamplingParams(**sampling_kwargs)
 
@@ -1064,6 +1072,7 @@ class VLLMGenerator:
         keep_special_tokens: bool = False,
         uncapped: bool = False,
         reply_watch: str | None = None,
+        verbatim: bool = False,
     ) -> list[str | None]:
         """Batch generation — vLLM handles batching internally via continuous batching."""
         # vLLM automatically handles batching with PagedAttention,
@@ -1077,6 +1086,7 @@ class VLLMGenerator:
             keep_special_tokens=keep_special_tokens,
             uncapped=uncapped,
             reply_watch=reply_watch,
+            verbatim=verbatim,
         )
 
     def generate_and_score(

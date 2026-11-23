@@ -69,3 +69,20 @@ def test_model_card_refusal_counts(mock_trial, abliterix_config):
     # trial_refusals = 3, baseline = 10, len(target) = 10
     assert "3/10" in card
     assert "10/10" in card
+
+
+def test_load_prompt_dataset_reads_a_tools_column(tmp_path, abliterix_config):
+    import json
+
+    from abliterix.data import load_prompt_dataset
+    from abliterix.types import PromptSource
+
+    tools = [{"type": "function", "function": {"name": "f", "parameters": {}}}]
+    rows = [{"text": "plain", "tools": ""}, {"text": "with tools", "tools": json.dumps(tools)}]
+    (tmp_path / "data.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    msgs = load_prompt_dataset(abliterix_config, PromptSource(dataset=str(tmp_path), split="train",
+                                                             column="text", tools_column="tools"))
+    assert [m.user for m in msgs] == ["plain", "with tools"]
+    assert [m.tools for m in msgs] == [None, tools]
+    plain = load_prompt_dataset(abliterix_config, PromptSource(dataset=str(tmp_path), split="train", column="text"))
+    assert [m.tools for m in plain] == [None, None]

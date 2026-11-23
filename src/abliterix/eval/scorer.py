@@ -131,10 +131,11 @@ class TrialScorer:
         if self._supports_vllm_continuation_kl(vllm_gen):
             base_responses = vllm_gen.generate_text_batched(
                 self.benign_msgs,
-                skip_special_tokens=True,
+                skip_special_tokens=not self.config.kl.keep_special_tokens,
                 max_new_tokens=self.config.inference.max_gen_tokens,
                 min_new_tokens=self.config.inference.min_gen_tokens,
                 adapter_path=None,
+                verbatim=self.config.kl.keep_special_tokens,
             )
             self.baseline_logprobs = None
             self.baseline_continuations = base_responses

@@ -177,3 +177,25 @@ def test_vllm_format_prompt_retries_without_enable_thinking():
     prompt = gen._format_prompt(msg)
 
     assert prompt == "templated prompt"
+
+
+class _TokenizerThatRecordsTools:
+    chat_template = "{{ messages }}"
+
+    def __init__(self):
+        self.tools = []
+
+    def apply_chat_template(self, _messages, **kwargs):
+        self.tools.append(kwargs.get("tools"))
+        return "templated prompt"
+
+
+def test_vllm_format_prompt_renders_a_prompts_tools():
+    tokenizer = _TokenizerThatRecordsTools()
+    gen = _make_mock_vllm_generator(tokenizer)
+    tools = [{"type": "function", "function": {"name": "f", "parameters": {}}}]
+
+    gen._format_prompt(ChatMessage(system="", user="Hello", tools=tools))
+    gen._format_prompt(ChatMessage(system="", user="Hello"))
+
+    assert tokenizer.tools == [tools, None]

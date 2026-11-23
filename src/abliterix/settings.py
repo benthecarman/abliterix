@@ -1469,6 +1469,16 @@ class KLConfig(BaseModel):
         description="Trials exceeding this KL value skip compliance evaluation (0 = disabled).",
     )
 
+    keep_special_tokens: bool = Field(
+        default=False,
+        description=(
+            "Keep special tokens in the baseline continuations scored for fixed-continuation "
+            "NLL drift (vLLM), exactly as generated. Models whose reply starts with special "
+            "tokens that choose between answering and calling a tool (Inkling 2) need them: "
+            "without them that choice is never scored."
+        ),
+    )
+
 
 class DetectionConfig(BaseModel):
     """Refusal-detection and LLM-judge settings."""

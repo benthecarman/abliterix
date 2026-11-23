@@ -427,6 +427,31 @@ def test_in_place_baseline_skips_unused_sampler_logprobs(capsys):
     assert "in-place KL" not in output
 
 
+def test_baseline_continuations_keep_special_tokens_when_asked():
+    """Inkling 2 chooses between answering and calling a tool with the special tokens
+    that open its reply; drift scores them only if the baseline keeps them verbatim."""
+    for keep in (False, True):
+        scorer = _make_scorer()
+        scorer.config.model.use_in_place_editing = True
+        scorer.config.kl.keep_special_tokens = keep
+        scorer.benign_msgs = ["prompt-a"]
+        scorer.target_msgs = []
+        scorer.detector = SimpleNamespace(evaluate_compliance=lambda *_args: 0)
+        seen = {}
+
+        class FakeVLLM:
+            def generate_text_batched(self, *args, **kwargs):
+                seen.update(kwargs)
+                return ["<|message_model|><|content_text|>hi"]
+
+            def score_continuations_nll(self, *args, **kwargs):
+                return torch.tensor([1.0])
+
+        scorer._capture_baseline(SimpleNamespace(_vllm_gen=FakeVLLM()))
+        assert seen["verbatim"] is keep
+        assert seen["skip_special_tokens"] is (not keep)
+
+
 def test_hf_multitoken_kl_scores_baseline_and_trial_on_shared_continuation():
     scorer = _make_scorer()
     scorer.config.kl.token_count = 2
