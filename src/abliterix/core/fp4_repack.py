@@ -106,7 +106,7 @@ class TensorEdit:
     """
 
     logical_name: str
-    kind: str  # "ega" | "direct" | "row_scale" | "expert_project" | "low_rank"
+    kind: str  # "ega" | "direct" | "row_scale" | "row_project" | "expert_project" | "low_rank"
     direction: Tensor | None  # 1-D float refusal direction (None for row_scale)
     strength: float
     preserve_row_norm: bool
@@ -117,7 +117,7 @@ class TensorEdit:
     projection_side: str | None = None  # "output" | "input"
     direct_transform: str = "standard"
     benign_dir: Tensor | None = None
-    # row_scale (router suppression):
+    # row_scale / row_project (router suppression):
     rows: list[int] | None = None
     scale: float | None = None
     # expert_project (one expert's slice):
@@ -127,6 +127,8 @@ class TensorEdit:
     right: Tensor | None = None
     # conv-span (direct / ega): orthonormal (hidden, k) basis projected off.
     basis: Tensor | None = None
+    # Orthogonality-preserving norm rescale along projected axis (columns for output-side).
+    preserve_projected_norm: bool = False
 
 
 def apply_tensor_edit(W: Tensor, edit: TensorEdit) -> Tensor:
@@ -152,6 +154,28 @@ def apply_tensor_edit(W: Tensor, edit: TensorEdit) -> Tensor:
         rows = torch.tensor(edit.rows, device=out.device)
         out[rows] = out[rows] * edit.scale
         return out
+    if edit.kind == "row_project":
+        if W32.dim() != 2 or not edit.rows or edit.direction is None:
+            raise ValueError(
+                f"row_project edit '{edit.logical_name}' expects a 2-D router "
+                f"weight, rows and a direction; got shape {tuple(W.shape)}"
+            )
+        if max(edit.rows) >= W32.shape[0]:
+            raise ValueError(
+                f"row_project edit '{edit.logical_name}': row {max(edit.rows)} "
+                f"out of range for {W32.shape[0]} experts"
+            )
+        v_hat = _normalise(edit.direction.to(device=W32.device, dtype=torch.float32))
+        if v_hat.shape[0] != W32.shape[1]:
+            raise ValueError(
+                f"row_project edit '{edit.logical_name}': direction len "
+                f"{v_hat.shape[0]} != hidden_dim {W32.shape[1]}"
+            )
+        out = W32.clone()
+        rows = torch.tensor(edit.rows, device=out.device)
+        proj = out[rows] @ v_hat
+        out[rows] = out[rows] - edit.strength * proj.unsqueeze(1) * v_hat.unsqueeze(0)
+        return out
     if edit.kind == "expert_project":
         return _apply_expert_project(W32, edit)
     if edit.kind == "low_rank":
@@ -170,6 +194,7 @@ def apply_tensor_edit(W: Tensor, edit: TensorEdit) -> Tensor:
             edit.basis,
             strength=edit.strength,
             preserve_row_norm=edit.preserve_row_norm,
+            preserve_projected_norm=edit.preserve_projected_norm,
         )
         return out.squeeze(0) if per_expert_2d else out
     if edit.kind == "ega":
@@ -204,6 +229,7 @@ def apply_tensor_edit(W: Tensor, edit: TensorEdit) -> Tensor:
             strength=edit.strength,
             axis_is_in=axis_is_in,
             preserve_row_norm=edit.preserve_row_norm,
+            preserve_projected_norm=edit.preserve_projected_norm,
         )
         return out.squeeze(0) if per_expert_2d else out
 
@@ -229,6 +255,7 @@ def apply_tensor_edit(W: Tensor, edit: TensorEdit) -> Tensor:
             else edit.benign_dir.to(device=dev, dtype=torch.float32),
             strength=edit.strength,
             preserve_row_norm=edit.preserve_row_norm,
+            preserve_projected_norm=edit.preserve_projected_norm,
         ).to(torch.float32)
 
     # Standard rank-1 ablation with the engine's exact side precedence
@@ -252,9 +279,14 @@ def apply_tensor_edit(W: Tensor, edit: TensorEdit) -> Tensor:
                 f"len {v.shape[0]} != in_features {in_f}"
             )
         W_new = W32 - edit.strength * (W32 @ v).unsqueeze(1) * v.unsqueeze(0)
-    if edit.preserve_row_norm:
-        orig = torch.linalg.vector_norm(W32, dim=1, keepdim=True)
-        new = torch.linalg.vector_norm(W_new, dim=1, keepdim=True).clamp(min=1e-8)
+    if edit.preserve_projected_norm or edit.preserve_row_norm:
+        norm_dim = (
+            (0 if side == "output" else 1) if edit.preserve_projected_norm else 1
+        )
+        orig = torch.linalg.vector_norm(W32, dim=norm_dim, keepdim=True)
+        new = torch.linalg.vector_norm(W_new, dim=norm_dim, keepdim=True).clamp(
+            min=1e-8
+        )
         W_new = W_new * (orig / new)
     return W_new
 
@@ -445,6 +477,7 @@ def record_steering_plan(
     """
     kernel = config.steering.decay_kernel
     preserve = config.steering.weight_normalization != WeightNorm.NONE
+    preserve_projected = config.steering.weight_normalization == WeightNorm.PROJECTED
     direct_transform = getattr(
         config.steering, "direct_transform", DirectTransform.STANDARD
     )
@@ -509,6 +542,7 @@ def record_steering_plan(
                         projection_side=side,
                         direct_transform=DirectTransform(direct_transform).value,
                         basis=basis if side == "output" else None,
+                        preserve_projected_norm=preserve_projected,
                     )
                 )
 
@@ -557,6 +591,7 @@ def record_steering_plan(
                         hidden_dim=int(v.shape[0]),
                         transposed=transposed,
                         basis=basis,
+                        preserve_projected_norm=preserve_projected,
                     )
                 )
 
@@ -567,6 +602,9 @@ def record_steering_plan(
         n_suppress = routing_config.n_suppress
         bias = routing_config.router_bias
         expert_w = routing_config.expert_ablation_weight
+        router_mode = getattr(
+            getattr(config, "experts", None), "router_suppression_mode", "scale"
+        )
         for layer_idx in range(n_layers):
             top = safety_experts.get(layer_idx, [])[:n_suppress]
             if not top:
@@ -577,17 +615,32 @@ def record_steering_plan(
             if gate is not None and bias < 0:
                 raw_name = name_by_param_id.get(id(gate.weight))
                 if raw_name is not None:
-                    edits.append(
-                        TensorEdit(
-                            logical_name=normalize_param_name(raw_name),
-                            kind="row_scale",
-                            direction=None,
-                            strength=0.0,
-                            preserve_row_norm=False,
-                            rows=[int(eid) for eid, _ in top],
-                            scale=max(0.0, 1.0 + bias / 10.0),
+                    if (
+                        router_mode == "directional"
+                        and gate.weight.shape[1] == v.shape[0]
+                    ):
+                        edits.append(
+                            TensorEdit(
+                                logical_name=normalize_param_name(raw_name),
+                                kind="row_project",
+                                direction=v.to(torch.float32).detach().cpu().clone(),
+                                strength=min(2.0, max(0.0, -bias / 10.0)),
+                                preserve_row_norm=False,
+                                rows=[int(eid) for eid, _ in top],
+                            )
                         )
-                    )
+                    else:
+                        edits.append(
+                            TensorEdit(
+                                logical_name=normalize_param_name(raw_name),
+                                kind="row_scale",
+                                direction=None,
+                                strength=0.0,
+                                preserve_row_norm=False,
+                                rows=[int(eid) for eid, _ in top],
+                                scale=max(0.0, 1.0 + bias / 10.0),
+                            )
+                        )
             fused = engine._locate_fused_weights(layer)
             if fused is None or expert_w <= 0:
                 continue
@@ -1883,6 +1936,11 @@ def save_plan(
                 # Likewise only conv-span edits carry a basis; an abliterix
                 # without it refuses such a plan rather than replaying rank 1.
                 **({"basis": cpu(e.basis)} if e.basis is not None else {}),
+                **(
+                    {"preserve_projected_norm": True}
+                    if e.preserve_projected_norm
+                    else {}
+                ),
             }
             for e in edits
         ],
