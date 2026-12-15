@@ -572,7 +572,8 @@ def test_vllm_activation_plan_editor_matches_direct_edits_and_restores(dsv41_che
     editor = VLLMActivationPlanEditor(fake_llm, engine)
     assert editor.probe_summary["counts"]["attn"] == len(engine.transformer_layers)
     assert editor.probe_summary["counts"]["routed_mlp"] == len(engine.transformer_layers)
-    assert editor.probe_summary["counts"]["shared_mlp"] == len(engine.transformer_layers)
+    assert editor.probe_summary["paths"]["routed_mlp"] == "ffn"
+    assert editor.probe_summary["counts"]["shared_mlp"] == 0
 
     res = editor.apply(edits)
     assert res["tensors"] > 0

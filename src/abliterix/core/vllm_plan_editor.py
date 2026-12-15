@@ -670,14 +670,14 @@ _ACT_SHARED_MLP_PATHS = (
     "mlp.shared_experts",
 )
 _ACT_ROUTED_MLP_PATHS = (
+    "ffn",
+    "mlp",
     "ffn.experts",
     "mlp.experts",
     "ffn.routed_experts",
     "mlp.routed_experts",
     "block_sparse_moe.experts",
     "moe.experts",
-    "ffn",
-    "mlp",
 )
 
 
