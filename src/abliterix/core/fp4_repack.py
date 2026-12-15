@@ -40,12 +40,14 @@ Faithfulness
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import json
 import math
 import os
 import re
 import shutil
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -1721,51 +1723,53 @@ def abliterate_fp4_to_disk(
         local_counts: dict[str, int] = {}
         local_errs: dict[str, float] = {}
         local_skipped: list[str] = []
-        for name, enc, group, here in edits_by_shard.get(fname, ()):
-            with lock:
-                if name in skipped:
+        dev_ctx = torch.cuda.device(dev) if dev.startswith("cuda") else contextlib.nullcontext()
+        with dev_ctx:
+            for name, enc, group, here in edits_by_shard.get(fname, ()):
+                with lock:
+                    if name in skipped:
+                        continue
+                tensors = {k: read(k, src) for k in enc.keys}
+                # Verify layout roundtrip idempotency once per unique (kind, fmt, shape, dtype).
+                do_verify = False
+                if verify_idempotent:
+                    t0_ref = tensors[enc.keys[0]]
+                    sig = (
+                        enc.kind,
+                        enc.fmt.kind if enc.fmt else None,
+                        tuple(t0_ref.shape),
+                        str(t0_ref.dtype),
+                    )
+                    with lock:
+                        if sig not in verified_layouts:
+                            verified_layouts.add(sig)
+                            do_verify = True
+                try:
+                    edited, err = _edit_encoded(
+                        enc,
+                        group,
+                        tensors,
+                        dev,
+                        verify_idempotent=do_verify,
+                        reference_dequant=reference_dequant,
+                        scale_search=scale_search,
+                    )
+                except ValueError as e:
+                    if strict:
+                        raise
+                    if verbose:
+                        print(f"  [yellow]skip {enc.kind} edit {name}: {e}[/]")
+                    local_skipped.append(name)
+                    with lock:
+                        skipped.add(name)
                     continue
-            tensors = {k: read(k, src) for k in enc.keys}
-            # Verify layout roundtrip idempotency once per unique (kind, fmt, shape, dtype).
-            do_verify = False
-            if verify_idempotent:
-                t0_ref = tensors[enc.keys[0]]
-                sig = (
-                    enc.kind,
-                    enc.fmt.kind if enc.fmt else None,
-                    tuple(t0_ref.shape),
-                    str(t0_ref.dtype),
-                )
-                with lock:
-                    if sig not in verified_layouts:
-                        verified_layouts.add(sig)
-                        do_verify = True
-            try:
-                edited, err = _edit_encoded(
-                    enc,
-                    group,
-                    tensors,
-                    dev,
-                    verify_idempotent=do_verify,
-                    reference_dequant=reference_dequant,
-                    scale_search=scale_search,
-                )
-            except ValueError as e:
-                if strict:
-                    raise
-                if verbose:
-                    print(f"  [yellow]skip {enc.kind} edit {name}: {e}[/]")
-                local_skipped.append(name)
-                with lock:
-                    skipped.add(name)
-                continue
-            for k in here:
-                out[k] = edited[k]
-            if shard_of[enc.keys[0]] == fname:
-                local_counts[enc.kind] = local_counts.get(enc.kind, 0) + 1
-                if err is not None:
-                    local_errs[name] = err
-            del tensors, edited
+                for k in here:
+                    out[k] = edited[k]
+                if shard_of[enc.keys[0]] == fname:
+                    local_counts[enc.kind] = local_counts.get(enc.kind, 0) + 1
+                    if err is not None:
+                        local_errs[name] = err
+                del tensors, edited
 
         copied_here = 0
         for k in keys:
@@ -1774,7 +1778,36 @@ def abliterate_fp4_to_disk(
                 copied_here += 1
 
         dst_path = dst_dir / fname
-        save_file(out, str(dst_path), metadata={"format": "pt"})
+        if dst_path.exists() or dst_path.is_symlink():
+            dst_path.unlink()
+        # Stage safetensors writes on fast local tmpdir when dst_dir lives on a
+        # different mount (e.g. network/FUSE volume), then stream out in 16 MiB
+        # chunks to avoid per-tensor tiny write amplification over FUSE.
+        stage_local = False
+        tmp_dir = Path(tempfile.gettempdir())
+        try:
+            est_bytes = src_path.stat().st_size
+            if os.stat(tmp_dir).st_dev != os.stat(dst_dir).st_dev:
+                if shutil.disk_usage(tmp_dir).free > est_bytes * 2:
+                    stage_local = True
+        except OSError:
+            stage_local = False
+
+        if stage_local:
+            fd, tmp_name = tempfile.mkstemp(prefix=".abliterix-", suffix=".safetensors", dir=str(tmp_dir))
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            try:
+                save_file(out, str(tmp_path), metadata={"format": "pt"})
+                with open(tmp_path, "rb") as rf, open(dst_path, "wb") as wf:
+                    shutil.copyfileobj(rf, wf, length=16 * 1024 * 1024)
+            finally:
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+        else:
+            save_file(out, str(dst_path), metadata={"format": "pt"})
         _drop_page_cache(dst_path)
         sz = dst_path.stat().st_size
         out_keys = list(out.keys())
@@ -1801,6 +1834,12 @@ def abliterate_fp4_to_disk(
         return fname, out_keys, sz
 
     if len(worker_devices) > 1:
+        # Pre-initialize CUDA contexts on the main thread before spawning workers
+        # to avoid concurrent driver/allocator initialization contention.
+        for dev in worker_devices:
+            if dev.startswith("cuda"):
+                torch.empty(0, device=dev)
+                torch.cuda.synchronize(dev)
         # Round-robin edited shards across available CUDA devices (1 shard/GPU at a time).
         buckets: list[list[tuple[int, str, list[str]]]] = [[] for _ in worker_devices]
         for idx_pos, item in enumerate(edited_list):
