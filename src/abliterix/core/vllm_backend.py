@@ -1123,8 +1123,7 @@ class VLLMGenerator:
                     dt = max(1e-3, time.monotonic() - t_start)
                     print(
                         f"    [watched] step={step_n} done={sum(done)}/{len(prompts)} "
-                        f"stopped={sum(stopped)} toks={total_toks} ({total_toks / dt:.1f} tok/s)",
-                        flush=True,
+                        f"stopped={sum(stopped)} toks={total_toks} ({total_toks / dt:.1f} tok/s)"
                     )
         except BaseException:
             unfinished = [req_id for i, req_id in enumerate(active_ids) if not done[i]]
