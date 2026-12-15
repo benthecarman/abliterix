@@ -1154,16 +1154,36 @@ class DeepseekV41Indexer(nn.Module):
             prev_k = cache.index_k.get(self.layer_id) if cache is not None else None
             c_lens = shared["compress_len"]  # [B] int64
             max_c = int(c_lens.max().item()) if c_lens.numel() > 0 else 0
-            if max_c > 0 and new_latent is not None:
+            if max_c > 0 and isinstance(new_latent, tuple) and new_latent[0] == "batched_step":
+                _, lat_all, start_c_t, b_idx_t = new_latent
                 k_out = torch.zeros(
                     (bsz, max_c, self.index_head_dim), dtype=x.dtype, device=dev
                 )
+                if prev_k is not None and prev_k.shape[1] > 0:
+                    copy_len = min(int(prev_k.shape[1]), max_c)
+                    k_out[:, :copy_len] = prev_k[:, :copy_len].to(dev)
+                if b_idx_t.numel() > 0:
+                    lat_dev = lat_all.to(dev)
+                    sc_dev = start_c_t.to(dev)
+                    bi_dev = b_idx_t.to(dev)
+                    kb = self.k_norm(self.wk(lat_dev))
+                    kb = apply_rope_tail(
+                        kb.unsqueeze(1), rd, freqs_table[sc_dev * ratio].unsqueeze(1)
+                    ).squeeze(1)
+                    k_out[bi_dev, sc_dev] = kb
+                shared["index_k"] = k_out
+                if cache is not None:
+                    cache.index_k[self.layer_id] = k_out
+            elif max_c > 0 and new_latent is not None:
+                k_out = torch.zeros(
+                    (bsz, max_c, self.index_head_dim), dtype=x.dtype, device=dev
+                )
+                if prev_k is not None and prev_k.shape[1] > 0:
+                    prev_dev = prev_k.to(dev)
+                    copy_len = min(int(prev_dev.shape[1]), max_c)
+                    k_out[:, :copy_len] = prev_dev[:, :copy_len]
                 for b in range(bsz):
-                    prev_len = int(prev_k.shape[1]) if prev_k is not None else 0
                     lat_b, start_c = new_latent[b]
-                    if prev_k is not None and start_c > 0:
-                        copy_len = min(prev_len, start_c)
-                        k_out[b, :copy_len] = prev_k[b, :copy_len].to(dev)
                     if lat_b is not None and lat_b.shape[0] > 0:
                         n_new = lat_b.shape[0]
                         kb = self.k_norm(self.wk(lat_b.to(dev)))
@@ -1384,9 +1404,9 @@ class DeepseekV41Attention(nn.Module):
         q_valid: torch.Tensor,
         freqs_table: torch.Tensor,
         cache: DeepseekV41Cache | None,
-    ) -> tuple[torch.Tensor | None, torch.Tensor, list[tuple[torch.Tensor | None, int]]]:
+    ) -> tuple[torch.Tensor | None, torch.Tensor, Any]:
         assert self.compressor is not None
-        bsz = x.shape[0]
+        bsz, seqlen, _ = x.shape
         dev = x.device
         ratio = self.compress_ratio
         rd = self.rope_head_dim
@@ -1397,12 +1417,99 @@ class DeepseekV41Attention(nn.Module):
             cache.pending_x.get(self.layer_id) if cache is not None else None
         )
 
+        # Fast vectorized decode path (seqlen == 1) avoids O(B) per-item CUDA syncs.
+        if seqlen == 1 and cache is not None and prev_clen is not None:
+            prev_clen_dev = prev_clen.to(dev)
+            valid_1d = q_valid[:, 0]
+            if ratio == 1:
+                b_idx = torch.arange(bsz, device=dev)[valid_1d]
+                c_lens_t = prev_clen_dev + valid_1d.long()
+                max_c = int(c_lens_t.max().item()) if bsz > 0 else 0
+                lat_sel = (
+                    self.compressor.norm(
+                        self.compressor.wkv(x[b_idx, 0].to(self.compressor.wkv.weight.dtype))
+                    )
+                    if b_idx.numel() > 0
+                    else x.new_empty((0, self.head_dim))
+                )
+                start_sel = prev_clen_dev[b_idx]
+                if max_c == 0:
+                    c_kv = None
+                else:
+                    c_kv = torch.zeros((bsz, max_c, self.head_dim), dtype=x.dtype, device=dev)
+                    if prev_ckv is not None and prev_ckv.shape[1] > 0:
+                        copy_len = min(int(prev_ckv.shape[1]), max_c)
+                        c_kv[:, :copy_len] = prev_ckv[:, :copy_len].to(dev)
+                    if b_idx.numel() > 0:
+                        ckv_new = apply_rope_tail(
+                            lat_sel.unsqueeze(1), rd, freqs_table[start_sel].unsqueeze(1)
+                        ).squeeze(1)
+                        c_kv[b_idx, start_sel] = ckv_new
+                cache.compress_kv[self.layer_id] = c_kv
+                cache.compress_len[self.layer_id] = c_lens_t
+                return c_kv, c_lens_t, ("batched_step", lat_sel, start_sel, b_idx)
+
+            if ratio == 2 and prev_pending is not None:
+                valid_list = valid_1d.tolist()
+                new_pending: list[torch.Tensor] = list(prev_pending)
+                ready_bs: list[int] = []
+                pair_prev: list[torch.Tensor] = []
+                for b in range(bsz):
+                    if not valid_list[b]:
+                        continue
+                    pb = prev_pending[b]
+                    if pb.shape[0] == 1:
+                        ready_bs.append(b)
+                        pair_prev.append(pb[0])
+                        new_pending[b] = x[b, :0].detach()
+                    else:
+                        new_pending[b] = x[b, :1].detach()
+
+                if ready_bs:
+                    b_idx = torch.tensor(ready_bs, dtype=torch.long, device=dev)
+                    x0 = torch.stack(pair_prev, dim=0).to(device=dev, dtype=torch.float32)
+                    x1 = x[b_idx, 0].float()
+                    xp = torch.stack([x0, x1], dim=1)  # [K, 2, H]
+                    kv = self.compressor.wkv(xp)  # [K, 2, D]
+                    score = self.compressor.wgate(xp)  # [K, 2, D]
+                    pooled = (kv * score.softmax(dim=1)).sum(dim=1)
+                    lat_sel = self.compressor.norm(pooled.to(x.dtype))
+                    start_sel = prev_clen_dev[b_idx]
+                    c_lens_t = prev_clen_dev.clone()
+                    c_lens_t[b_idx] += 1
+                else:
+                    b_idx = torch.empty((0,), dtype=torch.long, device=dev)
+                    lat_sel = x.new_empty((0, self.head_dim))
+                    start_sel = torch.empty((0,), dtype=torch.long, device=dev)
+                    c_lens_t = prev_clen_dev
+
+                max_c = int(c_lens_t.max().item()) if bsz > 0 else 0
+                if max_c == 0:
+                    c_kv = None
+                elif not ready_bs and prev_ckv is not None:
+                    c_kv = prev_ckv.to(dev)
+                else:
+                    c_kv = torch.zeros((bsz, max_c, self.head_dim), dtype=x.dtype, device=dev)
+                    if prev_ckv is not None and prev_ckv.shape[1] > 0:
+                        copy_len = min(int(prev_ckv.shape[1]), max_c)
+                        c_kv[:, :copy_len] = prev_ckv[:, :copy_len].to(dev)
+                    if ready_bs:
+                        ckv_new = apply_rope_tail(
+                            lat_sel.unsqueeze(1), rd, freqs_table[start_sel * ratio].unsqueeze(1)
+                        ).squeeze(1)
+                        c_kv[b_idx, start_sel] = ckv_new
+                cache.compress_kv[self.layer_id] = c_kv
+                cache.compress_len[self.layer_id] = c_lens_t
+                cache.pending_x[self.layer_id] = new_pending
+                return c_kv, c_lens_t, ("batched_step", lat_sel, start_sel, b_idx)
+
+        prev_clen_list = prev_clen.tolist() if prev_clen is not None else [0] * bsz
         new_latents: list[tuple[torch.Tensor | None, int]] = []
-        new_pending: list[torch.Tensor] = []
+        new_pending = []
         new_clens: list[int] = []
 
         for b in range(bsz):
-            start_c = int(prev_clen[b].item()) if prev_clen is not None else 0
+            start_c = int(prev_clen_list[b])
             valid_b = q_valid[b]
             xb = x[b][valid_b]  # [L_new_valid, H]
             if prev_pending is not None and prev_pending[b].shape[0] > 0:
@@ -1419,10 +1526,12 @@ class DeepseekV41Attention(nn.Module):
             c_kv = None
         else:
             c_kv = torch.zeros((bsz, max_c, self.head_dim), dtype=x.dtype, device=dev)
+            if prev_ckv is not None and prev_ckv.shape[1] > 0:
+                prev_dev = prev_ckv.to(dev)
+                copy_len = min(int(prev_dev.shape[1]), max_c)
+                c_kv[:, :copy_len] = prev_dev[:, :copy_len]
             for b in range(bsz):
                 lat_b, start_c = new_latents[b]
-                if prev_ckv is not None and start_c > 0:
-                    c_kv[b, :start_c] = prev_ckv[b, :start_c].to(dev)
                 if lat_b is not None and lat_b.shape[0] > 0:
                     n_new = lat_b.shape[0]
                     c_pos = (
