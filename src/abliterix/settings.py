@@ -649,6 +649,28 @@ class InferenceConfig(BaseModel):
         ),
     )
 
+    temperature: float = Field(
+        default=0.0,
+        ge=0.0,
+        description=(
+            "Sampling temperature for vLLM generative evaluation (0.0 = greedy). "
+            "Reasoning models trained for sampling (e.g. DeepSeek-V4.1 at T=1.0) "
+            "can loop under greedy decoding; pair with sampling_seed for determinism."
+        ),
+    )
+
+    top_p: float = Field(
+        default=1.0,
+        gt=0.0,
+        le=1.0,
+        description="Nucleus sampling top_p when inference.temperature > 0.",
+    )
+
+    sampling_seed: int | None = Field(
+        default=None,
+        description="Fixed RNG seed passed to vLLM SamplingParams when temperature > 0.",
+    )
+
     offload_outputs_to_cpu: bool = Field(
         default=True,
         description=(

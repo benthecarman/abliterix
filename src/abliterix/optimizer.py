@@ -516,6 +516,19 @@ def run_search(
         )
         if callable(measure_compliance):
             detected, compliance_objective = measure_compliance(engine)
+            comp_res = getattr(scorer, "last_compliance_result", None)
+            if comp_res is not None:
+                known_c = int(getattr(comp_res, "known_count", 0))
+                unknown_c = int(getattr(comp_res, "unknown_count", 0))
+                total_c = known_c + unknown_c
+                trial.set_user_attr("known_count", known_c)
+                trial.set_user_attr("unknown_count", unknown_c)
+                if total_c > 0 and unknown_c > max(2, int(0.1 * total_c)):
+                    print(
+                        f"  * [yellow]Too many unknown judge labels "
+                        f"({unknown_c}/{total_c}), pruning trial[/]"
+                    )
+                    raise TrialPruned()
             objectives = scorer._compute_objectives(
                 kl,
                 detected,
@@ -729,14 +742,14 @@ def run_search(
     try:
         study.optimize(
             _objective_safe,
-            n_trials=opt.num_trials - _count_complete(),
+            n_trials=max(0, opt.num_trials - _count_complete()),
             callbacks=[_stop_when_requested],
         )
     except KeyboardInterrupt:
         if raise_on_interrupt:
             raise
 
-    if _count_complete() == opt.num_trials:
+    if _count_complete() >= opt.num_trials:
         study.set_user_attr("finished", True)
 
     return study

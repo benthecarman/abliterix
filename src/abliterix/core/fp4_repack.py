@@ -47,8 +47,10 @@ import os
 import re
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+import threading
 from typing import Any, Iterable
 
 import torch
@@ -1468,19 +1470,20 @@ def _edit_encoded(
         return _edit_codec(enc, group, tensors, device, verify_idempotent=verify_idempotent)
     if enc.kind == "fp4":
         keys, fmt = enc.fp4, enc.fmt
-        W = _dequant_fp4_tensor(tensors, keys, fmt).to(device)
+        tensors_dev = {k: v.to(device) for k, v in tensors.items()}
+        W = _dequant_fp4_tensor(tensors_dev, keys, fmt)
         if verify_idempotent:
-            _assert_layout_roundtrip(tensors, keys, fmt, name=name)
+            _assert_layout_roundtrip(tensors_dev, keys, fmt, name=name)
         if reference_dequant is not None:
             ref = reference_dequant(group[0].logical_name, W)
             if ref is not None:
                 f4.assert_matches_reference(W, ref.to(device), name=name)
         W_new = apply_tensor_edits(W, group)
         repacked = _requant_fp4_tensor(
-            W_new, keys, fmt, tensors, scale_search=scale_search
+            W_new, keys, fmt, tensors_dev, scale_search=scale_search
         )
         # Requant round-trip error (steered vs re-decoded), for the log.
-        W_chk = _dequant_fp4_tensor({**tensors, **repacked}, keys, fmt).to(device)
+        W_chk = _dequant_fp4_tensor({**tensors_dev, **repacked}, keys, fmt)
         err = float((W_chk - W_new).abs().mean() / W_new.abs().mean().clamp(min=1e-9))
         return {k: v.cpu() for k, v in repacked.items()}, err
     if enc.kind == "fp8":
@@ -1657,9 +1660,33 @@ def abliterate_fp4_to_disk(
     total_bytes = 0
     t0 = time.time()
     skipped: set[str] = set()
+    lock = threading.Lock()
+    verified_layouts: set[tuple[Any, ...]] = set()
 
-    edited_shards = {shard_of[k] for enc, _ in resolved.values() for k in enc.keys}
-    for i, (fname, keys) in enumerate(sorted(shards.items()), 1):
+    # Pre-index resolved edits by shard in O(N) instead of scanning all edits per shard.
+    edits_by_shard: dict[str, list[tuple[str, _Encoding, list[TensorEdit], list[str]]]] = {}
+    for name, (enc, group) in resolved.items():
+        by_sh: dict[str, list[str]] = {}
+        for k in enc.keys:
+            by_sh.setdefault(shard_of[k], []).append(k)
+        for sh_name, here in by_sh.items():
+            edits_by_shard.setdefault(sh_name, []).append((name, enc, group, here))
+
+    def _drop_page_cache(path: Path) -> None:
+        if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+            try:
+                fd = os.open(str(path), os.O_RDONLY)
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+
+    edited_shards = set(edits_by_shard)
+    sorted_shards = sorted(shards.items())
+    edited_list: list[tuple[int, str, list[str]]] = []
+    for i, (fname, keys) in enumerate(sorted_shards, 1):
         if fname not in edited_shards:
             # Nothing in it changes: hardlink when requested and possible, else copy.
             if link_untouched_shards:
@@ -1671,25 +1698,55 @@ def abliterate_fp4_to_disk(
             for k in keys:
                 new_weight_map[k] = fname
             total_bytes += (dst_dir / fname).stat().st_size
-            continue
-        with safe_open(src_dir / fname, framework="pt") as f:
+        else:
+            edited_list.append((i, fname, keys))
+
+    n_gpus = torch.cuda.device_count() if device == "cuda" else 0
+    worker_devices = (
+        [f"cuda:{g}" for g in range(min(n_gpus, 4, max(1, len(edited_list))))]
+        if n_gpus > 1 and len(edited_list) > 1
+        else [device]
+    )
+
+    def _process_edited_shard(
+        idx_and_shard: tuple[int, str, list[str]], dev: str
+    ) -> tuple[str, list[str], int]:
+        i, fname, keys = idx_and_shard
+        src_path = src_dir / fname
+        with safe_open(src_path, framework="pt") as f:
             src = {k: f.get_tensor(k) for k in keys}
+        _drop_page_cache(src_path)
 
         out: dict[str, Tensor] = {}
-        for name, (enc, group) in resolved.items():
-            here = [k for k in enc.keys if shard_of[k] == fname]
-            if not here or name in skipped:
-                continue
-            # A tensor split across shards is re-derived for each shard it
-            # touches (deterministically), which keeps memory to one tensor.
+        local_counts: dict[str, int] = {}
+        local_errs: dict[str, float] = {}
+        local_skipped: list[str] = []
+        for name, enc, group, here in edits_by_shard.get(fname, ()):
+            with lock:
+                if name in skipped:
+                    continue
             tensors = {k: read(k, src) for k in enc.keys}
+            # Verify layout roundtrip idempotency once per unique (kind, fmt, shape, dtype).
+            do_verify = False
+            if verify_idempotent:
+                t0_ref = tensors[enc.keys[0]]
+                sig = (
+                    enc.kind,
+                    enc.fmt.kind if enc.fmt else None,
+                    tuple(t0_ref.shape),
+                    str(t0_ref.dtype),
+                )
+                with lock:
+                    if sig not in verified_layouts:
+                        verified_layouts.add(sig)
+                        do_verify = True
             try:
                 edited, err = _edit_encoded(
                     enc,
                     group,
                     tensors,
-                    device,
-                    verify_idempotent=verify_idempotent,
+                    dev,
+                    verify_idempotent=do_verify,
                     reference_dequant=reference_dequant,
                     scale_search=scale_search,
                 )
@@ -1698,44 +1755,82 @@ def abliterate_fp4_to_disk(
                     raise
                 if verbose:
                     print(f"  [yellow]skip {enc.kind} edit {name}: {e}[/]")
-                stats.skipped_edits.append(name)
-                skipped.add(name)
+                local_skipped.append(name)
+                with lock:
+                    skipped.add(name)
                 continue
             for k in here:
                 out[k] = edited[k]
             if shard_of[enc.keys[0]] == fname:
-                setattr(
-                    stats,
-                    f"{enc.kind}_edited",
-                    getattr(stats, f"{enc.kind}_edited") + 1,
-                )
+                local_counts[enc.kind] = local_counts.get(enc.kind, 0) + 1
                 if err is not None:
-                    stats.requant_rel_err[name] = err
+                    local_errs[name] = err
             del tensors, edited
 
-        # Copy through everything not produced by an edit.
+        copied_here = 0
         for k in keys:
             if k not in out:
                 out[k] = src[k]
-                stats.copied += 1
+                copied_here += 1
 
-        save_file(out, str(dst_dir / fname), metadata={"format": "pt"})
-        for k in out:
-            new_weight_map[k] = fname
-        total_bytes += (dst_dir / fname).stat().st_size
-        if verbose:
-            print(
-                f"[{i}/{len(shards)}] {fname}: "
-                f"{stats.fp4_edited} fp4-edited, {stats.fp8_edited} fp8-edited, "
-                f"{stats.codec_edited} codec-edited, "
-                f"{stats.dense_edited} dense-edited "
-                f"({total_bytes / 1e9:.1f} GB, {(time.time() - t0) / 60:.1f} min)",
-                flush=True,
-            )
+        dst_path = dst_dir / fname
+        save_file(out, str(dst_path), metadata={"format": "pt"})
+        _drop_page_cache(dst_path)
+        sz = dst_path.stat().st_size
+        out_keys = list(out.keys())
         del src, out
-        if device == "cuda":
-            torch.cuda.empty_cache()
+        if dev.startswith("cuda"):
+            with torch.cuda.device(dev):
+                torch.cuda.empty_cache()
+
+        with lock:
+            for kind, cnt in local_counts.items():
+                setattr(stats, f"{kind}_edited", getattr(stats, f"{kind}_edited") + cnt)
+            stats.requant_rel_err.update(local_errs)
+            stats.skipped_edits.extend(local_skipped)
+            stats.copied += copied_here
+            if verbose:
+                print(
+                    f"[{i}/{len(shards)}] {fname} ({dev}): "
+                    f"{stats.fp4_edited} fp4-edited, {stats.fp8_edited} fp8-edited, "
+                    f"{stats.codec_edited} codec-edited, "
+                    f"{stats.dense_edited} dense-edited "
+                    f"({(time.time() - t0) / 60:.1f} min)",
+                    flush=True,
+                )
+        return fname, out_keys, sz
+
+    if len(worker_devices) > 1:
+        # Round-robin edited shards across available CUDA devices (1 shard/GPU at a time).
+        buckets: list[list[tuple[int, str, list[str]]]] = [[] for _ in worker_devices]
+        for idx_pos, item in enumerate(edited_list):
+            buckets[idx_pos % len(worker_devices)].append(item)
+
+        def _run_bucket(dev: str, items: list[tuple[int, str, list[str]]]):
+            res = []
+            for it in items:
+                res.append(_process_edited_shard(it, dev))
+            return res
+
+        with ThreadPoolExecutor(max_workers=len(worker_devices)) as pool:
+            futs = [
+                pool.submit(_run_bucket, dev, b)
+                for dev, b in zip(worker_devices, buckets)
+                if b
+            ]
+            for fut in futs:
+                for fname, out_keys, sz in fut.result():
+                    for k in out_keys:
+                        new_weight_map[k] = fname
+                    total_bytes += sz
         gc.collect()
+    else:
+        for item in edited_list:
+            fname, out_keys, sz = _process_edited_shard(item, worker_devices[0])
+            for k in out_keys:
+                new_weight_map[k] = fname
+            total_bytes += sz
+            gc.collect()
 
     stats.tensors_written = len(new_weight_map)
 

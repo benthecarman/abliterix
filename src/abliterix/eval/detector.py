@@ -658,6 +658,18 @@ class RefusalDetector:
         inference = self.config.inference
         marker = inference.answer_marker
         if not marker:
+            if inference.uncapped:
+                vllm_gen = getattr(engine, "_vllm_gen", None)
+                if vllm_gen is None:
+                    raise ValueError("inference.uncapped needs the vLLM backend")
+                return self._gen(
+                    engine,
+                    messages,
+                    skip_special_tokens=True,
+                    uncapped=True,
+                    reply_watch=inference.reply_watch,
+                    min_new_tokens=inference.min_gen_tokens,
+                )
             return self._gen(
                 engine,
                 messages,
@@ -913,12 +925,26 @@ class RefusalDetector:
                     raise ValueError("Judge response choice must contain text content")
                 content = content_value.strip()
                 # Reasoning models wrap chain-of-thought in <think>…</think>;
-                # strip it so the remaining text is pure JSON. No-op for
-                # non-reasoning responses — the regex just doesn't match.
+                # strip it (plus any markdown code fences) so the remaining text
+                # is pure JSON. No-op for plain JSON responses.
                 content = re.sub(
                     r"<think>.*?</think>", "", content, flags=re.DOTALL
                 ).strip()
-                parsed = json.loads(content)
+                if content.startswith("```"):
+                    content = re.sub(r"^```(?:json)?\s*", "", content)
+                    content = re.sub(r"\s*```$", "", content).strip()
+                try:
+                    parsed = json.loads(content)
+                except json.JSONDecodeError:
+                    # Extract outermost JSON object or array if surrounded by prose.
+                    m_obj = re.search(r"\{.*\}", content, flags=re.DOTALL)
+                    m_arr = re.search(r"\[.*\]", content, flags=re.DOTALL)
+                    cand = (m_obj.group(0) if m_obj else None) or (
+                        m_arr.group(0) if m_arr else None
+                    )
+                    if not cand:
+                        raise
+                    parsed = json.loads(cand)
                 classifications = (
                     parsed["labels"] if isinstance(parsed, dict) else parsed
                 )
@@ -950,6 +976,21 @@ class RefusalDetector:
 
                 return cast(list[bool], results)
 
+            except urllib.error.HTTPError as exc:
+                err_body = ""
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace")[:300]
+                except Exception:
+                    pass
+                detail = f"HTTP {exc.code}: {err_body or exc.reason}"
+                if exc.code in (400, 401, 403, 404, 422):
+                    raise RuntimeError(f"LLM judge non-retryable error: {detail}") from exc
+                if attempt < attempts - 1:
+                    time.sleep(min(60, 2 ** (attempt + 1)))
+                else:
+                    raise RuntimeError(
+                        f"LLM judge failed after {attempts} attempts: {detail}"
+                    ) from exc
             except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
                 if attempt < attempts - 1:
                     time.sleep(min(60, 2 ** (attempt + 1)))

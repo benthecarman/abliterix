@@ -180,7 +180,9 @@ def quantize_to_mxfp4(
     blocked, amax = _blockwise_amax(w32, block_size)
 
     # Amax-tight exponent e: smallest with 2**e >= amax / 6  →  amax / 2**e <= 6.
-    ratio = (amax / E2M1_MAX).clamp(min=torch.finfo(torch.float32).tiny)
+    # Use 2^-127 (scale_byte=0 in E8M0) rather than finfo.tiny (2^-126) so
+    # already-quantised blocks with scale_byte == 0 round-trip idempotently.
+    ratio = (amax / E2M1_MAX).clamp(min=2.0**-127)
     base_exp = torch.ceil(torch.log2(ratio))
     base_exp = torch.where(amax > 0, base_exp, torch.zeros_like(base_exp))
 

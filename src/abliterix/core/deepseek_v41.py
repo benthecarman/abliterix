@@ -830,7 +830,12 @@ class FrozenFP8EngramEmbedding(nn.Module):
         if len(self._shards) == 1:
             _, _, w, s = self._shards[0]
             idx = indices.to(device=w.device, dtype=torch.long)
-            vals = F.embedding(idx, w).float().unflatten(-1, (-1, self.block_size))
+            vals = (
+                F.embedding(idx, w.view(torch.uint8))
+                .view(w.dtype)
+                .float()
+                .unflatten(-1, (-1, self.block_size))
+            )
             sc = e8m0_to_float(F.embedding(idx, s)).unsqueeze(-1)
             out = (vals * sc).flatten(-2).to(out_dtype)
             return out.to(device=out_device, non_blocking=(out_device.type == "cuda"))
@@ -848,7 +853,10 @@ class FrozenFP8EngramEmbedding(nn.Module):
             pos = mask.nonzero(as_tuple=False).squeeze(-1)
             local_ids = f_dev[pos] - lo
             vals = (
-                F.embedding(local_ids, w).float().unflatten(-1, (-1, self.block_size))
+                F.embedding(local_ids, w.view(torch.uint8))
+                .view(w.dtype)
+                .float()
+                .unflatten(-1, (-1, self.block_size))
             )
             sc = e8m0_to_float(F.embedding(local_ids, s)).unsqueeze(-1)
             gathered = (vals * sc).flatten(-2).to(out_dtype)

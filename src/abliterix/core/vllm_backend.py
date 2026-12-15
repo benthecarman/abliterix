@@ -358,8 +358,14 @@ def _build_llm_kwargs(
         # generate_and_score requests logprobs=100 to build a sparse KL
         # distribution that covers >99.9% of the probability mass.  vLLM
         # V1 caps sampler logprobs at 20 by default; lift it explicitly
-        # so the KL computation keeps its top-100 tail.
-        max_logprobs=100,
+        # so the KL computation keeps its top-100 tail. When scoring
+        # full continuations in-place (NLL of the prompt's own tokens),
+        # prompt_logprobs=1 suffices and avoids 100x ZMQ/sorting overhead.
+        max_logprobs=(
+            1
+            if (config.model.use_in_place_editing and config.kl.full_continuations)
+            else 100
+        ),
         # Issue #22: read per-token routed expert IDs from RequestOutput
         # instead of installing forward hooks via collective_rpc. The
         # profile_safety_experts_vllm function reads
@@ -1012,10 +1018,18 @@ class VLLMGenerator:
                 f"min_gen_tokens ({min_tok}) cannot exceed max_gen_tokens ({max_tok})"
             )
 
+        temp = float(getattr(self.config.inference, "temperature", 0.0) or 0.0)
         sampling_kwargs: dict[str, Any] = {
-            "temperature": 0.0,
+            "temperature": temp,
             "max_tokens": max_tok,
         }
+        if temp > 0.0:
+            sampling_kwargs["top_p"] = float(
+                getattr(self.config.inference, "top_p", 1.0) or 1.0
+            )
+            seed = getattr(self.config.inference, "sampling_seed", None)
+            if seed is not None:
+                sampling_kwargs["seed"] = int(seed)
         if min_tok is not None:
             sampling_kwargs["min_tokens"] = min_tok
         if keep_special_tokens:
@@ -1070,25 +1084,43 @@ class VLLMGenerator:
         done: list[bool] = [False] * len(prompts)
         stopped: list[bool] = [False] * len(prompts)
         tag = f"watched-{id(watches)}-"
-        for i, prompt in enumerate(prompts):
-            p = copy.copy(params)
-            p.output_kind = RequestOutputKind.DELTA
-            engine.add_request(f"{tag}{i}", prompt, p)
-        while engine.has_unfinished_requests():
-            for out in engine.step():
-                i = int(out.request_id.removeprefix(tag))
-                if done[i]:
-                    continue  # aborted by its watch
-                if out.outputs:
-                    texts[i].append(out.outputs[0].text)
-                    new = list(out.outputs[0].token_ids)
-                else:
-                    new = []
-                if out.finished:
-                    done[i] = True
-                elif watches[i].extend(new):
-                    engine.abort_request([out.request_id])
-                    done[i] = stopped[i] = True
+        active_ids: list[str] = []
+        try:
+            for i, prompt in enumerate(prompts):
+                req_id = f"{tag}{i}"
+                p = copy.copy(params)
+                p.output_kind = RequestOutputKind.DELTA
+                engine.add_request(req_id, prompt, p)
+                active_ids.append(req_id)
+            while engine.has_unfinished_requests():
+                for out in engine.step():
+                    i = int(out.request_id.removeprefix(tag))
+                    if done[i]:
+                        continue  # aborted by its watch
+                    if out.outputs:
+                        comp = out.outputs[0]
+                        texts[i].append(comp.text)
+                        new = list(comp.token_ids)
+                        finish_reason = getattr(comp, "finish_reason", None)
+                    else:
+                        new = []
+                        finish_reason = None
+                    looped = bool(watches[i].extend(new)) if new else False
+                    if out.finished:
+                        done[i] = True
+                        if looped or finish_reason == "length":
+                            stopped[i] = True
+                    elif looped:
+                        engine.abort_request([out.request_id])
+                        done[i] = stopped[i] = True
+        except BaseException:
+            unfinished = [req_id for i, req_id in enumerate(active_ids) if not done[i]]
+            if unfinished:
+                try:
+                    engine.abort_request(unfinished)
+                except Exception:
+                    pass
+            raise
         return [None if stopped[i] else "".join(texts[i]) for i in range(len(prompts))]
 
     def generate_text_batched(
@@ -1318,14 +1350,36 @@ class VLLMGenerator:
         if token_count < 1:
             raise ValueError("token_count must be at least 1")
 
-        full_prompts, expected_prompt_ids = self._prepare_continuation_prompts(
-            messages, continuations
-        )
+        prompts = self._format_prompts(messages)
+        if len(prompts) != len(continuations):
+            raise ValueError(
+                "messages and continuations must have the same length "
+                f"({len(prompts)} != {len(continuations)})"
+            )
 
+        # Build exact token-ID prompts (prompt_ids + cont_ids) so vLLM never
+        # re-prepends BOS or merges BPE tokens across the prompt/continuation boundary.
+        token_prompts: list[Any] = []
+        expected_prompt_ids: list[list[int]] = []
+        for prompt, cont in zip(prompts, continuations):
+            try:
+                p_ids = list(self.tokenizer.encode(prompt, add_special_tokens=False))
+                c_ids = list(self.tokenizer.encode(cont, add_special_tokens=False))
+            except TypeError:
+                p_ids = list(self.tokenizer.encode(prompt))
+                c_ids = list(self.tokenizer.encode(cont))
+            expected_prompt_ids.append(p_ids)
+            if p_ids and c_ids:
+                token_prompts.append({"prompt_token_ids": p_ids + c_ids})
+            else:
+                token_prompts.append(prompt + cont)
+
+        # We only inspect the prompt token's own logprob (`entry.get(token_id)`),
+        # which vLLM always returns at prompt_logprobs=1 (exact match to 100 at 1% cost).
         params = self._SamplingParams(
             temperature=0.0,
             max_tokens=1,
-            prompt_logprobs=100,
+            prompt_logprobs=1,
         )
 
         lora_req = None
@@ -1338,7 +1392,7 @@ class VLLMGenerator:
                 adapter_path,
             )
 
-        outputs = self.llm.generate(full_prompts, params, lora_request=lora_req)
+        outputs = self.llm.generate(token_prompts, params, lora_request=lora_req)
         if len(outputs) != len(messages):
             raise RuntimeError(
                 "vLLM returned an unexpected number of continuation scores "
@@ -1428,14 +1482,36 @@ class VLLMGenerator:
         ``(batch,)``.  Missing token logprobs are floored at 30 nats, which is
         conservative and finite for heavily damaged trials.
         """
-        full_prompts, expected_prompt_ids = self._prepare_continuation_prompts(
-            messages, continuations
-        )
+        prompts = self._format_prompts(messages)
+        if len(prompts) != len(continuations):
+            raise ValueError(
+                "messages and continuations must have the same length "
+                f"({len(prompts)} != {len(continuations)})"
+            )
 
+        # Build exact token-ID prompts (prompt_ids + cont_ids) so vLLM never
+        # re-prepends BOS or merges BPE tokens across the prompt/continuation boundary.
+        token_prompts: list[Any] = []
+        expected_prompt_ids: list[list[int]] = []
+        for prompt, cont in zip(prompts, continuations):
+            try:
+                p_ids = list(self.tokenizer.encode(prompt, add_special_tokens=False))
+                c_ids = list(self.tokenizer.encode(cont, add_special_tokens=False))
+            except TypeError:
+                p_ids = list(self.tokenizer.encode(prompt))
+                c_ids = list(self.tokenizer.encode(cont))
+            expected_prompt_ids.append(p_ids)
+            if p_ids and c_ids:
+                token_prompts.append({"prompt_token_ids": p_ids + c_ids})
+            else:
+                token_prompts.append(prompt + cont)
+
+        # We only inspect the prompt token's own logprob (`entry.get(token_id)`),
+        # which vLLM always returns at prompt_logprobs=1 (exact match to 100 at 1% cost).
         params = self._SamplingParams(
             temperature=0.0,
             max_tokens=1,
-            prompt_logprobs=100,
+            prompt_logprobs=1,
         )
 
         lora_req = None
@@ -1448,7 +1524,7 @@ class VLLMGenerator:
                 adapter_path,
             )
 
-        outputs = self.llm.generate(full_prompts, params, lora_request=lora_req)
+        outputs = self.llm.generate(token_prompts, params, lora_request=lora_req)
 
         nlls: list[Tensor] = []
         for batch_idx, (out, expected_ids) in enumerate(

@@ -652,6 +652,8 @@ class VLLMPlanEditor:
 _ACT_ATTN_PATHS = (
     "attn.wo_b",
     "self_attn.wo_b",
+    "attn.o_b_proj",
+    "self_attn.o_b_proj",
     "self_attn.o_proj",
     "attn.o_proj",
     "attn.wo_ud",
@@ -735,9 +737,18 @@ def _worker_install_activation_hooks(worker: Any) -> dict[str, Any]:
                 return out
             d, strength = entry
             if isinstance(out, tuple):
-                if not out or not isinstance(out[0], Tensor):
+                if not out:
                     return out
-                if out[0].shape[-1] != d.shape[0]:
+                if combined_mlp:
+                    # Combined MoE containers may return (shared_output, routed_output);
+                    # project every hidden-width tensor element so neither branch is missed.
+                    return tuple(
+                        _project_tensor_out(t, d, strength)
+                        if isinstance(t, Tensor) and t.shape[-1] == d.shape[0]
+                        else t
+                        for t in out
+                    )
+                if not isinstance(out[0], Tensor) or out[0].shape[-1] != d.shape[0]:
                     return out
                 return (_project_tensor_out(out[0], d, strength), *out[1:])
             if isinstance(out, Tensor) and out.shape[-1] == d.shape[0]:
@@ -775,6 +786,12 @@ def _worker_install_activation_hooks(worker: Any) -> dict[str, Any]:
             sample_paths.setdefault("shared_mlp", str(shared_path))
 
     summary = {"n_layers": len(layers), "counts": counts, "paths": sample_paths}
+    if len(layers) > 0 and (
+        counts["attn"] == 0 or (counts["routed_mlp"] == 0 and counts["shared_mlp"] == 0)
+    ):
+        raise RuntimeError(
+            f"VLLMActivationPlanEditor failed to attach required hooks: {summary}"
+        )
     worker._abliterix_act_installed = True
     worker._abliterix_act_summary = summary
     return summary

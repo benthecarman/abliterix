@@ -382,7 +382,16 @@ class TrialScorer:
 
         use_continuation_nll_drift = self._use_vllm_continuation_kl(vllm_gen)
         if use_continuation_nll_drift:
-            if self.config.inference.uncapped:
+            # Score fixed-continuation NLL via cheap prefill FIRST so trials
+            # exceeding prune_threshold skip expensive uncapped benign generation.
+            damage_value = self._measure_vllm_continuation_kl(
+                vllm_gen,
+                adapter_path,
+            )
+            prune_thr = self.config.kl.prune_threshold
+            if prune_thr > 0 and damage_value > prune_thr:
+                responses = []
+            elif self.config.inference.uncapped:
                 raw_resp = vllm_gen.generate_text_batched(
                     self.benign_msgs,
                     skip_special_tokens=True,
@@ -400,10 +409,6 @@ class TrialScorer:
                     min_new_tokens=self.config.inference.min_gen_tokens,
                     adapter_path=adapter_path,
                 )
-            damage_value = self._measure_vllm_continuation_kl(
-                vllm_gen,
-                adapter_path,
-            )
         elif vllm_gen is not None and self.config.kl.token_count > 1:
             if self.baseline_continuations is None:
                 raise RuntimeError(

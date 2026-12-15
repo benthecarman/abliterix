@@ -246,7 +246,9 @@ def quantize_to_fp8_blockwise(
     tiles = padded.reshape(n_r, br, n_c, bc).permute(0, 2, 1, 3)
     amax = tiles.abs().amax(dim=(-2, -1))  # (n_r, n_c)
 
-    tiny = torch.finfo(torch.float32).tiny
+    # E8M0 byte 0 encodes 2^-127; clamping to finfo.tiny (2^-126) breaks
+    # idempotent round-trip on blocks whose stored scale_byte == 0.
+    tiny = 2.0**-127 if power_of_two_scale else torch.finfo(torch.float32).tiny
     scale = (amax / _E4M3_MAX).clamp(min=tiny)
     if power_of_two_scale:
         scale = torch.pow(2.0, torch.ceil(torch.log2(scale)))
