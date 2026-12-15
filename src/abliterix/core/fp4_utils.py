@@ -328,6 +328,11 @@ def detect_fp4_format(quantization_config: dict | None) -> Fp4Format | None:
         return Fp4Format("mxfp4", int(group) if group else 32)
     if method in ("nvfp4", "modelopt_fp4", "modelopt", "nvfp4_ptq"):
         return Fp4Format("nvfp4", int(group) if group else 16)
+    # Hybrid FP8 + MXFP4 checkpoints (DeepSeek-V4 / DeepSeek-V4.1): top-level
+    # quant_method is "fp8" while routed experts are OCP MXFP4 (expert_dtype="fp4").
+    expert_dtype = str(quantization_config.get("expert_dtype", "")).lower()
+    if expert_dtype in ("fp4", "mxfp4"):
+        return Fp4Format("mxfp4", int(group) if group else 32)
     return None
 
 

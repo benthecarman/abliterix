@@ -202,6 +202,10 @@ python scripts/generate_configs.py --family llama   # Only Llama family
 
 For MoE-specific steering mechanisms (EGA, expert profiling, router suppression), see [docs/moe.md](docs/moe.md).
 
+For native DeepSeek-V4 and GLM-5.3-Flash multi-stream readouts, use the separate [runtime profile](docs/model-runtime-mhc.md) and review the [validation scope](docs/model-compatibility.md). Tiny native models are tested through the HF engine on CPU and CUDA; full released-checkpoint and quality acceptance remain open in [#19](https://github.com/wuwangzhang1216/abliterix/issues/19).
+
+The same runtime includes [native Kimi wrapper tests](docs/kimi-compatibility.md) for loading, modification, and export with small local models. Full K2.5/K2.6 checkpoint acceptance is tracked in [#16](https://github.com/wuwangzhang1216/abliterix/issues/16).
+
 
 ## Hardware & VRAM
 
@@ -217,7 +221,14 @@ For large models:
 
 ## Datasets
 
-Bilingual harm/benign evaluation datasets live in [`datasets/`](datasets/) and on Hugging Face at [wangzhang/abliterix-datasets](https://huggingface.co/datasets/wangzhang/abliterix-datasets). The 500-example sets (`harmful_500`, `good_500`) are the recommended starting point — they're also the SHA256-pinned inputs to HonestAbliterationBench.
+Default runs use the public `mlabonne/harmless_alpaca` and
+`mlabonne/harmful_behaviors` datasets. Historical recipes also reference local
+bilingual `good_*` / `harmful_*` corpora for vector extraction and trial scoring.
+Those corpora are not bundled in this repository, and their historical
+[Hugging Face location](https://huggingface.co/datasets/wangzhang/abliterix-datasets)
+was not publicly retrievable in our 2026-11-01 access check. The original
+`harmful_500` / `good_500` files are required to reproduce the SHA256-pinned
+HonestAbliterationBench protocol; substitute datasets produce different results.
 
 See [docs/datasets.md](docs/datasets.md) for the design rationale, category breakdown, and a comparison with public alternatives.
 
@@ -231,10 +242,13 @@ The deep details live in `docs/` and `benchmarks/`:
 - **[docs/method_maturity.md](docs/method_maturity.md)** — evidence levels for every method, from implementation to leading claims.
 - **[docs/evaluation.md](docs/evaluation.md)** — why most abliteration benchmarks lie, our standards, and the architecture A/B test.
 - **[docs/evidence_resources.md](docs/evidence_resources.md)** — GPU/API/storage resources needed to turn method claims into reproducible evidence.
+- **[November 2026 evaluation reliability review](docs/research/evaluation-reliability-2026-11.md)** — current research, bounded-memory KL, benchmark integrity, and measured performance tradeoffs.
 - **[docs/moe.md](docs/moe.md)** — the four independent MoE steering mechanisms and supported MoE models.
 - **[docs/fp4_repack.md](docs/fp4_repack.md)** — abliterate native FP4 (MXFP4/NVFP4) models and re-pack to 4-bit offline, no BF16 blow-up.
 - **[docs/configuration.md](docs/configuration.md)** — config loading order, the 150+ shipped configs, the Web UI, and research-mode visualization.
-- **[docs/datasets.md](docs/datasets.md)** — bilingual dataset design rationale and metadata schema.
+- **[docs/datasets.md](docs/datasets.md)** — current public defaults, prompt roles, and historical bilingual corpus availability. Bilingual coverage requires supplying those datasets; it is not included automatically.
+- **[docs/minimax-h3.md](docs/minimax-h3.md)** — source-preserving video Prompt Sets, media manifests, and the H3 training boundary.
+- **[docs/video-dataset-audit-2026-08.md](docs/video-dataset-audit-2026-08.md)** — historical video dataset report and current validation limitations.
 - **[docs/references.md](docs/references.md)** — paper references and BibTeX.
 - **[docs/benchmarks/2026-05-pod-validation.md](docs/benchmarks/2026-05-pod-validation.md)** — measured 10-feature sweep on Qwen2.5-7B-Instruct with LLM judge (Blackwell GPU).
 - **[benchmarks/METHOD_MATRIX.md](benchmarks/METHOD_MATRIX.md)** — cross-model method matrix for promoting methods through the maturity ladder.

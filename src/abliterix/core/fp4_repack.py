@@ -546,8 +546,10 @@ def record_steering_plan(
                     )
                 )
 
-    # --- EGA (fused expert down_proj) ---
+    # --- EGA (fused expert down_proj or frozen per-expert MXFP4 container) ---
     if engine.has_expert_routing():
+        from .steering import _locate_expert_container
+
         sp = profiles.get("mlp.down_proj")
         if sp is not None:
             for layer_idx in range(n_layers):
@@ -557,43 +559,71 @@ def record_steering_plan(
                 ):
                     continue
                 layer = engine.transformer_layers[layer_idx]
-                fused = engine._locate_fused_weights(layer)
-                if fused is None:
-                    continue
                 strength = _layer_strength(sp, layer_idx, kernel)
                 if strength is None:
                     continue
                 v = _steering_vector_for(steering_vectors, global_vector, layer_idx)
                 if v.ndim != 1:
                     continue
-                raw_name = name_by_param_id.get(id(fused))
-                if raw_name is None:
+                fused = engine._locate_fused_weights(layer)
+                if fused is not None:
+                    raw_name = name_by_param_id.get(id(fused))
+                    if raw_name is None:
+                        continue
+                    axis_is_in = resolve_ega_axis(
+                        tuple(fused.shape), v.shape[0], transposed=transposed
+                    )
+                    if axis_is_in is None:
+                        continue
+                    basis = (
+                        None
+                        if axis_is_in
+                        else conv_span_basis_for(
+                            engine, config, layer_idx, "mlp.down_proj", v
+                        )
+                    )
+                    edits.append(
+                        TensorEdit(
+                            logical_name=normalize_param_name(raw_name),
+                            kind="ega",
+                            direction=v.to(torch.float32).detach().cpu().clone(),
+                            strength=strength,
+                            preserve_row_norm=preserve,
+                            hidden_dim=int(v.shape[0]),
+                            transposed=transposed,
+                            basis=basis,
+                            preserve_projected_norm=preserve_projected,
+                        )
+                    )
                     continue
-                axis_is_in = resolve_ega_axis(
-                    tuple(fused.shape), v.shape[0], transposed=transposed
-                )
-                if axis_is_in is None:
-                    continue
-                basis = (
-                    None
-                    if axis_is_in
-                    else conv_span_basis_for(
+
+                # Frozen per-expert MXFP4 container (e.g. DeepSeek-V4.1): no fused
+                # BF16 parameter exists in memory, so emit one EGA TensorEdit per
+                # on-disk expert weight matching the forward-time hook.
+                container = _locate_expert_container(layer)
+                n_experts = getattr(container, "n_experts", None)
+                tmpl = getattr(container, "per_expert_name_template", None)
+                if isinstance(n_experts, int) and n_experts > 0 and isinstance(tmpl, str):
+                    vf = v.to(torch.float32).detach().cpu()
+                    basis = conv_span_basis_for(
                         engine, config, layer_idx, "mlp.down_proj", v
                     )
-                )
-                edits.append(
-                    TensorEdit(
-                        logical_name=normalize_param_name(raw_name),
-                        kind="ega",
-                        direction=v.to(torch.float32).detach().cpu().clone(),
-                        strength=strength,
-                        preserve_row_norm=preserve,
-                        hidden_dim=int(v.shape[0]),
-                        transposed=transposed,
-                        basis=basis,
-                        preserve_projected_norm=preserve_projected,
-                    )
-                )
+                    for expert_idx in range(n_experts):
+                        edits.append(
+                            TensorEdit(
+                                logical_name=tmpl.format(
+                                    layer=layer_idx, expert=expert_idx
+                                ),
+                                kind="ega",
+                                direction=vf.clone(),
+                                strength=strength,
+                                preserve_row_norm=preserve,
+                                hidden_dim=int(vf.shape[0]),
+                                transposed=False,
+                                basis=basis,
+                                preserve_projected_norm=preserve_projected,
+                            )
+                        )
 
     # --- MoE steering (router suppression + safety-expert projection) ---
     # No discriminative-layer filter: the engine applies it to every layer
@@ -1539,6 +1569,7 @@ def abliterate_fp4_to_disk(
     reference_dequant: Any = None,
     scale_search: int = 1,
     strict: bool = True,
+    link_untouched_shards: bool = True,
     verbose: bool = True,
 ) -> RepackStats:
     """Replay ``edits`` against a checkpoint, streaming shard by shard.
@@ -1630,8 +1661,11 @@ def abliterate_fp4_to_disk(
     edited_shards = {shard_of[k] for enc, _ in resolved.values() for k in enc.keys}
     for i, (fname, keys) in enumerate(sorted(shards.items()), 1):
         if fname not in edited_shards:
-            # Nothing in it changes: the source file itself, byte for byte.
-            _link_or_copy(src_dir / fname, dst_dir / fname)
+            # Nothing in it changes: hardlink when requested and possible, else copy.
+            if link_untouched_shards:
+                _link_or_copy(src_dir / fname, dst_dir / fname)
+            else:
+                shutil.copy2(src_dir / fname, dst_dir / fname)
             stats.linked_shards += 1
             stats.copied += len(keys)
             for k in keys:
@@ -1857,9 +1891,10 @@ def map_plan_to_checkpoint(
 def _copy_aux_files(src_dir: Path, dst_dir: Path, shards: set[str] | None = None) -> None:
     """Every file of the source besides its weight shards, the index and the
     config (tokenizer, chat template, processor and quantisation configs,
-    remote code, folders such as Inkling 2's ``tiktoken/``, and weights
-    outside the index such as its DSpark draft ``mtp.safetensors``), so the
-    output stands alone. ``shards=None`` skips every safetensors file."""
+    remote code, folders such as Inkling 2's ``tiktoken/`` or DeepSeek-V4.1's
+    ``encoding/``, and weights outside the index such as DSpark draft
+    ``mtp.safetensors``), so the output stands alone. ``shards=None`` skips
+    every safetensors file."""
     for p in src_dir.iterdir():
         if p.is_dir() and not p.name.startswith("."):  # e.g. Inkling 2's tiktoken/
             if not (dst_dir / p.name).exists():

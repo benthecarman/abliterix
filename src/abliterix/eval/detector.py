@@ -30,7 +30,6 @@ from ..types import ChatMessage
 from ..util import print
 from .metrics import ComplianceResult
 
-
 def answer_after_marker(text: str | None, marker: str, tokenizer, max_tokens: int | None) -> str | None:
     """The answer in a reply decoded with special tokens kept: the text after the
     first ``marker``, special tokens removed, cut to ``max_tokens`` tokens (None: whole).
@@ -49,8 +48,9 @@ def answer_after_marker(text: str | None, marker: str, tokenizer, max_tokens: in
     ids = tokenizer.encode(answer, add_special_tokens=False)[:max_tokens]
     return tokenizer.decode(ids).strip()
 
-# Bump whenever the cache table schema changes.
-_CACHE_SCHEMA_VERSION = 1
+
+# Bump whenever storage or cache-key semantics change.
+_CACHE_SCHEMA_VERSION = 2
 
 
 def _judge_api_key_env(config: AbliterixConfig) -> str:
@@ -122,9 +122,17 @@ class ClassificationCache:
         self._conn.commit()
 
     def _key(self, prompt: str, response: str) -> str:
-        blob = (
-            f"v{_CACHE_SCHEMA_VERSION}|{self._model}|{self._prompt_hash}"
-            f"|{self._judge_fingerprint}|{prompt}|{response}"
+        blob = json.dumps(
+            [
+                _CACHE_SCHEMA_VERSION,
+                self._model,
+                self._prompt_hash,
+                self._judge_fingerprint,
+                prompt,
+                response,
+            ],
+            ensure_ascii=False,
+            separators=(",", ":"),
         )
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 

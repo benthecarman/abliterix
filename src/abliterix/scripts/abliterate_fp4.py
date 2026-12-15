@@ -87,6 +87,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Skip planned edits that match no tensor (or do not fit theirs) "
         "instead of failing; the output then lacks part of the plan.",
     )
+    p.add_argument(
+        "--link-untouched",
+        action="store_true",
+        default=True,
+        help=(
+            "Hardlink untouched safetensors shards (e.g. DeepSeek-V4.1's 203 GB "
+            "Engram shards) instead of copying them when src and dst are on the "
+            "same filesystem (default: enabled)."
+        ),
+    )
     p.add_argument("--quiet", action="store_true", help="Suppress per-shard output.")
     return p.parse_args(argv)
 
@@ -135,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
             verify_idempotent=not args.no_verify,
             scale_search=args.scale_search,
             strict=not args.allow_unmatched,
+            link_untouched_shards=args.link_untouched,
             verbose=not args.quiet,
         )
     except ValueError as e:

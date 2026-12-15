@@ -23,6 +23,7 @@ from transformers import (
     AutoTokenizer,
     BatchEncoding,
     BitsAndBytesConfig,
+    GenerationConfig,
     PretrainedConfig,
     PreTrainedModel,
     PreTrainedTokenizerBase,
@@ -36,8 +37,12 @@ from transformers.generation import (
 
 from ..settings import AbliterixConfig
 from ..types import ChatMessage, QuantMode, SteeringMode, VectorMethod, WeightNorm
-from ..util import chunk_batches, flush_memory, print, chat_template_kwargs
+from ..util import chat_template_kwargs, chunk_batches, flush_memory, print
+from .bnb_utils import is_bnb_int8_weight, validate_bnb_int8_weight
 from . import fp8_utils
+from .deepseek_v41 import is_deepseek_v41_config_dict, load_deepseek_v41_model
+from .mhc import capture_mhc_reads, native_mhc_backbone
+from .quantization_validation import validate_quantization_state
 
 # transformers < 5.0 uses torch_dtype=, >= 5.0 uses dtype= in from_pretrained.
 import transformers as _tf
@@ -153,14 +158,76 @@ def resolve_model_class(
     of dual-registered MoE VLMs such as some Qwen3.5-MoE checkpoints).
     """
     configs = PretrainedConfig.get_config_dict(model_id, revision=revision)
+    config_dicts = configs if isinstance(configs, tuple) else (configs,)
+    for cfg in config_dicts:
+        if isinstance(cfg, dict):
+            _validate_transformers_architecture(cfg)
     if text_only:
         return AutoModelForCausalLM
-
-    config_dicts = configs if isinstance(configs, tuple) else (configs,)
 
     if any(isinstance(cfg, dict) and "vision_config" in cfg for cfg in config_dicts):
         return AutoModelForImageTextToText
     return AutoModelForCausalLM
+
+
+def _validate_transformers_architecture(
+    config: dict[str, Any], runtime: AbliterixConfig | None = None
+) -> None:
+    """Explain missing upstream registrations without changing dependencies."""
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+    auto_map = config.get("auto_map")
+    if isinstance(auto_map, dict) and auto_map.get("AutoConfig"):
+        return
+    for cfg in (config, config.get("text_config")):
+        if not isinstance(cfg, dict):
+            continue
+        model_type = cfg.get("model_type")
+        if model_type not in {
+            "deepseek_v4",
+            "deepseek_v41",
+            "deepseek_v41_text",
+            "glm5_next",
+            "glm5_next_text",
+        }:
+            continue
+        # A checkpoint with its own configuration class follows the existing
+        # trust_remote_code flow rather than requiring a native registration.
+        auto_map = cfg.get("auto_map")
+        if isinstance(auto_map, dict) and auto_map.get("AutoConfig"):
+            continue
+        # DeepSeek-V4.1 uses Abliterix's built-in frozen-MXFP4 loader rather
+        # than requiring an upstream Transformers CONFIG_MAPPING registration.
+        if (
+            model_type not in {"deepseek_v41", "deepseek_v41_text"}
+            and model_type not in CONFIG_MAPPING
+        ):
+            raise RuntimeError(
+                f"Installed Transformers {_tf.__version__} does not register "
+                f"the {model_type!r} architecture. Official model code is present "
+                "in Transformers 5.20.2. See docs/model-compatibility.md "
+                "for the native multi-stream runtime and validation scope."
+            )
+        if runtime is None:
+            continue
+        if model_type == "glm5_next" and runtime.model.text_only:
+            raise ValueError(
+                "GLM-5.3-Flash uses AutoModelForImageTextToText for text prompts too. "
+                "Set model.text_only=false to load its native generation head."
+            )
+        if (
+            runtime.model.backend != "hf"
+            or runtime.model.use_torch_compile
+            or runtime.steering.steering_mode
+            not in (SteeringMode.LORA, SteeringMode.DIRECT)
+            or runtime.steering.vector_method == VectorMethod.RDO
+            or runtime.steering.cliff_head_ablation
+        ):
+            raise ValueError(
+                "Native mHC reads support eager HF direct and LoRA weight edits. "
+                "Runtime block-output hooks, RDO and cliff-head ablation need "
+                "separate stream/head mappings. See docs/model-compatibility.md."
+            )
 
 
 def _bf16_compute_supported() -> bool:
@@ -182,6 +249,7 @@ def _register_mtp_layer_types_adapter(
     model_id: str,
     trust_remote_code: bool | None,
     revision: str | None = None,
+    runtime: AbliterixConfig | None = None,
 ) -> None:
     """Register models whose ``layer_types`` includes MTP head layers.
 
@@ -200,7 +268,17 @@ def _register_mtp_layer_types_adapter(
             trust_remote_code=trust_remote_code,
             revision=revision,
         )
-        cfg_dict = cfgs[0] if isinstance(cfgs, tuple) else cfgs
+    except Exception:
+        return
+
+    cfg_dict = cfgs[0] if isinstance(cfgs, tuple) else cfgs
+    if not isinstance(cfg_dict, dict):
+        return
+    # Reuse the metadata already fetched by this preflight, before tokenizer
+    # or model loading. Unsupported native architectures need an actionable
+    # error, not an implicit global Transformers upgrade.
+    _validate_transformers_architecture(cfg_dict, runtime)
+    try:
         layer_types = cfg_dict.get("layer_types")
         n_hidden = cfg_dict.get("num_hidden_layers")
         if not (layer_types and n_hidden and len(layer_types) > n_hidden):
@@ -334,12 +412,12 @@ def _captured_logprobs(sampler: _LogitsSampler, expected_steps: int) -> Tensor:
 
 
 def _make_generation_config_savable(model: Module) -> None:
-    """Enable sampling in a generation config that sets sampling parameters.
+    """Normalize inactive sampling parameters without changing decoding mode.
 
-    Transformers refuses to save a generation config that sets sampling
-    parameters without ``do_sample`` (GLM-5.3 ships ``top_p`` alone), which
-    aborts the whole export. Such parameters show the model's authors intended
-    sampling, so enable it, unless the config is invalid for other reasons.
+    Model defaults can retain sampling parameters after the caller selects
+    greedy or beam decoding. Transformers rejects those settings on save,
+    even though generation ignores them. Repair a copy, preserving the
+    caller's selected mode and leaving unrelated validation errors visible.
     """
     import copy
 
@@ -351,21 +429,40 @@ def _make_generation_config_savable(model: Module) -> None:
         return
     except ValueError:
         pass
+    if generation_config.do_sample is True:
+        return
+
     repaired = copy.deepcopy(generation_config)
-    repaired.do_sample = True
+    defaults = GenerationConfig()
+    for name in (
+        "temperature",
+        "top_p",
+        "min_p",
+        "top_h",
+        "typical_p",
+        "top_k",
+        "epsilon_cutoff",
+        "eta_cutoff",
+    ):
+        if hasattr(repaired, name) and hasattr(defaults, name):
+            setattr(repaired, name, getattr(defaults, name))
+    # top_k also selects contrastive search in older Transformers releases.
+    # Never silently change that mode to greedy decoding during export.
+    if repaired.get_generation_mode() != generation_config.get_generation_mode():
+        return
     try:
         repaired.validate(strict=True)
     except ValueError:
         return
     print(
-        "* [yellow]Enabling sampling in the generation config, which sets "
-        "sampling parameters without it[/]"
+        "* [yellow]Resetting inactive sampling parameters in the exported "
+        "generation config; the selected decoding mode is unchanged[/]"
     )
     model.generation_config = repaired
 
 
-def _forward_supports_logits_to_keep(model: Module) -> bool:
-    """Return whether the underlying model explicitly limits output logits.
+def _forward_supports_kwarg(model: Module, name: str) -> bool:
+    """Return whether the underlying model explicitly accepts a keyword.
 
     PEFT and ``torch.compile`` expose generic ``**kwargs`` forward signatures,
     so inspect their wrapped base model instead.  A generic ``**kwargs`` alone
@@ -395,8 +492,12 @@ def _forward_supports_logits_to_keep(model: Module) -> bool:
         break
 
     try:
-        return "logits_to_keep" in inspect.signature(current.forward).parameters
-    except (TypeError, ValueError):
+        parameter = inspect.signature(current.forward).parameters.get(name)
+        return parameter is not None and parameter.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    except (AttributeError, TypeError, ValueError):
         return False
 
 
@@ -418,6 +519,8 @@ def _move_to_meta(model: Module) -> None:
                 )
 
 
+def _forward_supports_logits_to_keep(model: Module) -> bool:
+    return _forward_supports_kwarg(model, "logits_to_keep")
 def _required_lora_rank(config: AbliterixConfig) -> int:
     """Return the adapter rank required by every configured vector recipe."""
     steering = config.steering
@@ -480,6 +583,7 @@ class SteeringEngine:
             model_id,
             config.model.trust_remote_code,
             config.model.revision,
+            runtime=config,
         )
 
         self.tokenizer = load_tokenizer(
@@ -531,7 +635,25 @@ class SteeringEngine:
         self._is_native_fp8 = False
         self._is_native_mxfp4 = False
         self._is_dsv4_hybrid_fp8_fp4 = False
+        self._is_deepseek_v41 = False
         try:
+            _raw_cfgs = PretrainedConfig.get_config_dict(
+                model_id,
+                trust_remote_code=config.model.trust_remote_code,
+                revision=config.model.revision,
+            )
+            _raw_cfg = _raw_cfgs[0] if isinstance(_raw_cfgs, tuple) else _raw_cfgs
+            if is_deepseek_v41_config_dict(_raw_cfg):
+                self._is_deepseek_v41 = True
+                print(
+                    "  [dim]Detected DeepSeek-V4.1 architecture — using native "
+                    "frozen-MXFP4 + HBM/mmap-Engram loader[/]"
+                )
+        except Exception:
+            pass
+        try:
+            if self._is_deepseek_v41:
+                raise StopIteration
             from transformers import AutoConfig as _AC
 
             _auto_cfg = _AC.from_pretrained(
@@ -649,20 +771,35 @@ class SteeringEngine:
                         config.model.experts_implementation
                     )
 
-                self.model = resolve_model_class(
-                    model_id,
-                    config.model.revision,
-                    text_only=config.model.text_only,
-                ).from_pretrained(
-                    model_id,
-                    **{_dtype_kwarg: dtype},
-                    device_map=config.model.device_map,
-                    max_memory=self.max_memory,
-                    trust_remote_code=self.trusted_models.get(model_id),
-                    revision=config.model.revision,
-                    offload_folder="/tmp/offload",
-                    **extra,
-                )
+                if self._is_deepseek_v41:
+                    torch_dtype = (
+                        getattr(torch, dtype)
+                        if isinstance(dtype, str) and hasattr(torch, dtype)
+                        else (dtype if isinstance(dtype, torch.dtype) else torch.bfloat16)
+                    )
+                    self.model = load_deepseek_v41_model(
+                        model_id,
+                        revision=config.model.revision,
+                        dtype=torch_dtype,
+                        device_map=config.model.device_map,
+                        max_memory=self.max_memory,
+                        tokenizer=self.tokenizer,
+                    )
+                else:
+                    self.model = resolve_model_class(
+                        model_id,
+                        config.model.revision,
+                        text_only=config.model.text_only,
+                    ).from_pretrained(
+                        model_id,
+                        **{_dtype_kwarg: dtype},
+                        device_map=config.model.device_map,
+                        max_memory=self.max_memory,
+                        trust_remote_code=self.trusted_models.get(model_id),
+                        revision=config.model.revision,
+                        offload_folder="/tmp/offload",
+                        **extra,
+                    )
 
                 if self.trusted_models.get(model_id) is None:
                     self.trusted_models[model_id] = True
@@ -709,12 +846,16 @@ class SteeringEngine:
                             "offline.[/]"
                         )
 
+                validate_quantization_state(self.model, stage="after loading")
+
                 # Smoke-test: a single forward pass catches dtype-related
                 # runtime errors (inf/nan probability tensors, etc.).
+                self._validate_int8_state()
                 self._generate(
                     [ChatMessage(system=config.system_prompt, user="What is 1+1?")],
                     max_new_tokens=1,
                 )
+                self._validate_int8_state()
             except (
                 Exception
             ) as error:  # Model loading may fail with diverse errors (OOM, dtype, CUDA)
@@ -736,6 +877,17 @@ class SteeringEngine:
 
         if self.model is None:
             raise RuntimeError("Failed to load model with all configured dtypes.")
+
+        if native_mhc_backbone(self.model) is not None:
+            # Check the actual native class too when remote metadata bypassed
+            # preflight, before installing adapters or compiling the model.
+            _validate_transformers_architecture(
+                {"model_type": self.model.config.model_type}, runtime=config
+            )
+            print(
+                "* Native mHC readouts: per-block attention inputs and final "
+                "normalized LM-head input"
+            )
 
         # bnb 4-bit: non-quantized tensors (embed/norm/lm_head) may still be
         # float16 after load (including dtype="auto" when the checkpoint is
@@ -784,14 +936,22 @@ class SteeringEngine:
 
         if self.has_expert_routing():
             fused = self._locate_fused_weights(self.transformer_layers[0])
-            n_experts = fused.shape[0] if fused is not None else "?"
+            if fused is not None:
+                n_experts: Any = fused.shape[0]
+                expert_kind = "fused"
+            else:
+                from .steering import _locate_expert_container
+
+                container = _locate_expert_container(self.transformer_layers[0])
+                n_experts = getattr(container, "n_experts", "?")
+                expert_kind = "frozen"
             n_gate_layers = sum(
                 1
                 for layer in self.transformer_layers
                 if self._locate_router(layer) is not None
             )
             print(
-                f"* MoE model detected: [bold]{n_experts}[/] fused experts, "
+                f"* MoE model detected: [bold]{n_experts}[/] {expert_kind} experts, "
                 f"[bold]{n_gate_layers}[/] router layers"
             )
 
@@ -839,19 +999,52 @@ class SteeringEngine:
         # DeepSeek-V4's official encoder has no add_generation_prompt: it ends a
         # conversation whose last message is from the user with the assistant
         # prefix itself. Only pass the flag to encoders that accept it.
-        params = inspect.signature(encode_fn).parameters.values()
-        takes_generation_prompt = any(
-            p.name == "add_generation_prompt" or p.kind is p.VAR_KEYWORD for p in params
+        signature = inspect.signature(encode_fn)
+        params = signature.parameters
+        prompt_param = params.get("add_generation_prompt")
+        if prompt_param is not None and prompt_param.kind in (
+            prompt_param.VAR_POSITIONAL,
+            prompt_param.VAR_KEYWORD,
+        ):
+            prompt_param = None
+        takes_generation_prompt = prompt_param is not None or any(
+            p.kind is p.VAR_KEYWORD for p in params.values()
         )
+        # Bind once so required options and misspelled encoder_kwargs fail at
+        # installation. BoundArguments also handles positional-only flags.
+        call_kwargs = dict(encoder_kwargs)
+        if takes_generation_prompt:
+            call_kwargs["add_generation_prompt"] = False
+        positional_args: list[Any] = [[]]
+        for p in list(params.values())[1:]:
+            if p.kind is not p.POSITIONAL_ONLY:
+                break
+            if p.name in call_kwargs:
+                positional_args.append(call_kwargs.pop(p.name))
+            elif p.default is not p.empty:
+                positional_args.append(p.default)
+            else:
+                raise TypeError(f"Custom encoder {path} requires option {p.name!r}")
+        try:
+            signature.bind(*positional_args, **call_kwargs)
+        except TypeError as exc:
+            raise TypeError(
+                f"Invalid options for custom encoder {path}: {exc}"
+            ) from exc
 
         def _encode(messages, add_generation_prompt: bool) -> str:
+            bound = signature.bind(messages, *positional_args[1:], **call_kwargs)
             if takes_generation_prompt:
-                return encode_fn(
-                    messages,
-                    add_generation_prompt=add_generation_prompt,
-                    **encoder_kwargs,
-                )
-            return encode_fn(messages, **encoder_kwargs)
+                if prompt_param is not None:
+                    bound.arguments["add_generation_prompt"] = add_generation_prompt
+                else:
+                    kwargs_name = next(
+                        p.name for p in params.values() if p.kind is p.VAR_KEYWORD
+                    )
+                    bound.arguments[kwargs_name]["add_generation_prompt"] = (
+                        add_generation_prompt
+                    )
+            return encode_fn(*bound.args, **bound.kwargs)
 
         def _patched(
             conversation,
@@ -878,10 +1071,13 @@ class SteeringEngine:
                 return_tensors=return_tensors,
                 padding=kw.get("padding", False),
                 truncation=kw.get("truncation", False),
+                # Encoders own their BOS/EOS tokens, like HF chat templates.
+                add_special_tokens=False,
             )
             return enc["input_ids"]
 
         tok.apply_chat_template = _patched  # type: ignore[assignment]
+        self._custom_encoder_installed = True
         print(
             f"  [dim]Installed custom encoder from {path.name} "
             f"(kwargs={encoder_kwargs or {}})[/]"
@@ -1014,6 +1210,7 @@ class SteeringEngine:
     def _init_adapters(self):
         """Wrap the base model in PEFT LoRA adapters targeting steerable modules."""
         assert isinstance(self.model, PreTrainedModel)
+        validate_quantization_state(self.model, stage="before adapter initialization")
 
         # Build a map from module id to its full path in the model tree.
         # We use full paths (not leaf names) to avoid collisions with identically
@@ -1023,6 +1220,7 @@ class SteeringEngine:
         id_to_path: dict[int, str] = {
             id(m): name for name, m in self.model.named_modules()
         }
+        self._validate_int8_state()
 
         target_paths: set[str] = set()
         for idx in range(len(self.transformer_layers)):
@@ -1046,6 +1244,9 @@ class SteeringEngine:
         )
 
         self.model = cast(PeftModel, get_peft_model(self.model, self.peft_config))
+        # Adapter insertion can redispatch offloaded weights after the load
+        # smoke test, so validate the resulting metadata as well.
+        validate_quantization_state(self.model, stage="after adapter initialization")
 
         # PEFT inherits the base layer's dtype for LoRA A/B weights.  For FP8
         # models this produces Float8_e4m3fn parameters that crash F.linear
@@ -1055,6 +1256,8 @@ class SteeringEngine:
             for name, param in self.model.named_parameters():
                 if "lora_" in name and param.dtype in _fp8:
                     param.data = param.data.to(torch.bfloat16)
+
+        self._validate_int8_state()
 
         # Pre-cache references to every lora_B weight tensor for O(adapter-count)
         # resets instead of a full named_modules walk.
@@ -1069,6 +1272,20 @@ class SteeringEngine:
             f"* LoRA adapters initialised "
             f"({len(targets)} modules, leaves: {', '.join(leaf_summary)})"
         )
+
+    def _validate_int8_state(self) -> None:
+        """Check int8 metadata before expensive extraction and optimization."""
+        for name, module in self.model.named_modules():
+            # The underlying module is visited separately; skip PEFT wrappers.
+            if getattr(module, "base_layer", None) is not None:
+                continue
+            if is_bnb_int8_weight(module):
+                try:
+                    validate_bnb_int8_weight(module)
+                except RuntimeError as error:
+                    raise RuntimeError(
+                        f"Invalid bitsandbytes int8 state in {name or '<root>'}: {error}"
+                    ) from error
 
     @staticmethod
     def _patch_moe_config_for_fp8(model_id: str, revision: str | None = None) -> None:
@@ -1166,6 +1383,9 @@ class SteeringEngine:
         with suppress(Exception):
             layers = m.backbone.layers  # NemotronH
             return self._truncate_to_hidden_layers(m, layers)
+        with suppress(Exception):
+            layers = m.layers  # Native DeepSeek-V4.1 top-level layers
+            return self._truncate_to_hidden_layers(m, layers)
         layers = m.model.layers
         return self._truncate_to_hidden_layers(m, layers)
 
@@ -1212,6 +1432,15 @@ class SteeringEngine:
         # then o_b_proj back to the hidden size; o_b_proj writes the residual.
         with suppress(Exception):
             _register("attn.o_proj", layer.self_attn.o_b_proj)  # ty:ignore[possibly-missing-attribute]
+
+        # DeepSeek-V4.1 native loader — checkpoint uses `attn.wo_b` / `attn.wq_b`
+        # and `ffn.shared_experts.w2`.
+        with suppress(Exception):
+            _register("attn.o_proj", layer.attn.wo_b)  # ty:ignore[possibly-missing-attribute]
+        with suppress(Exception):
+            _register("attn.q_b_proj", layer.attn.wq_b)  # ty:ignore[possibly-missing-attribute]
+        with suppress(Exception):
+            _register("mlp.down_proj", layer.ffn.shared_experts.w2)  # ty:ignore[possibly-missing-attribute]
 
         # Multi-head Latent Attention (MLA) projections — DeepSeek-V2/V3,
         # GLM-4.7-Flash, Qwen3-Next. Q goes through a low-rank LoRA pair
@@ -1375,6 +1604,11 @@ class SteeringEngine:
                 fused = self._locate_fused_weights(self.transformer_layers[0])
                 if fused is not None and fused.dim() == 3:
                     components.add("mlp.down_proj")
+                else:
+                    from .steering import _locate_expert_container
+
+                    if _locate_expert_container(self.transformer_layers[0]) is not None:
+                        components.add("mlp.down_proj")
             except Exception:
                 pass
         return sorted(components)
@@ -1478,6 +1712,7 @@ class SteeringEngine:
         for path in [
             "mlp.gate",
             "mlp.router",
+            "ffn.gate",
             "moe.gate",
             "mixer.gate",
             "block_sparse_moe.gate",
@@ -1734,27 +1969,37 @@ class SteeringEngine:
         self._dequant_cache.clear()
         self._dequant_cache_bytes = 0
 
-        qconfig = self._build_quant_config()
-        extra: dict[str, Any] = {}
-        if qconfig is not None:
-            extra["quantization_config"] = qconfig
+        if getattr(self, "_is_deepseek_v41", False):
+            self.model = load_deepseek_v41_model(
+                self.config.model.model_id,
+                revision=self.config.model.revision,
+                dtype=dtype,
+                device_map=self.config.model.device_map,
+                max_memory=self.max_memory,
+                tokenizer=self.tokenizer,
+            )
+        else:
+            qconfig = self._build_quant_config()
+            extra: dict[str, Any] = {}
+            if qconfig is not None:
+                extra["quantization_config"] = qconfig
 
-        self.model = resolve_model_class(
-            self.config.model.model_id,
-            self.config.model.revision,
-            text_only=self.config.model.text_only,
-        ).from_pretrained(
-            self.config.model.model_id,
-            **{_dtype_kwarg: dtype},
-            device_map=self.config.model.device_map,
-            max_memory=self.max_memory,
-            trust_remote_code=self.trusted_models.get(self.config.model.model_id),
-            revision=self.config.model.revision,
-            **extra,
-        )
-        if self.config.model.quant_method == QuantMode.FP8 or self._is_native_fp8:
-            if not self._should_skip_fp8_dequant():
-                self._dequant_fp8_to_bf16()
+            self.model = resolve_model_class(
+                self.config.model.model_id,
+                self.config.model.revision,
+                text_only=self.config.model.text_only,
+            ).from_pretrained(
+                self.config.model.model_id,
+                **{_dtype_kwarg: dtype},
+                device_map=self.config.model.device_map,
+                max_memory=self.max_memory,
+                trust_remote_code=self.trusted_models.get(self.config.model.model_id),
+                revision=self.config.model.revision,
+                **extra,
+            )
+            if self.config.model.quant_method == QuantMode.FP8 or self._is_native_fp8:
+                if not self._should_skip_fp8_dequant():
+                    self._dequant_fp8_to_bf16()
         self._init_adapters()
         self._init_expert_routing()
         self.needs_reload = False
@@ -1907,6 +2152,13 @@ class SteeringEngine:
     # Tokenisation helpers
     # ------------------------------------------------------------------
 
+    def _chat_tokenizer_options(self) -> dict[str, bool]:
+        # The engine also tokenizes text rendered with tokenize=False. Keep
+        # that path consistent with the custom encoder's direct tokenization.
+        if getattr(self, "_custom_encoder_installed", False):
+            return {"add_special_tokens": False}
+        return {}
+
     def _render_messages(self, messages: list[ChatMessage]) -> list[str]:
         """Render messages exactly as the model-facing tokenizer sees them."""
         chats = []
@@ -1917,12 +2169,12 @@ class SteeringEngine:
             chat.append({"role": "user", "content": msg.user})
             chats.append(chat)
 
-        kwargs = dict(
-            add_generation_prompt=True,
-            tokenize=False,
-            enable_thinking=False,
+        kwargs = {
+            "add_generation_prompt": True,
+            "tokenize": False,
+            "enable_thinking": False,
             **chat_template_kwargs(getattr(self, "config", None)),
-        )
+        }
         if any(getattr(m, "tools", None) for m in messages):
             # Tools differ per prompt, so each is rendered on its own.
             texts = [
@@ -1948,6 +2200,7 @@ class SteeringEngine:
             padding=False,
             return_attention_mask=False,
             return_token_type_ids=False,
+            **self._chat_tokenizer_options(),
         )
         input_ids = encoded["input_ids"]
         lengths = [len(row) for row in input_ids]
@@ -1979,6 +2232,7 @@ class SteeringEngine:
             return_tensors="pt",
             padding=True,
             return_token_type_ids=False,
+            **self._chat_tokenizer_options(),
         ).to(self.model.device)
 
     # ------------------------------------------------------------------
@@ -2128,6 +2382,7 @@ class SteeringEngine:
         min_new_tokens: int | None = None,
     ) -> tuple[list[str], Tensor]:
         """Batched wrapper around :meth:`generate_and_score`."""
+        offload = getattr(self.config.inference, "offload_outputs_to_cpu", False)
         all_resp: list[str] = []
         all_lp: list[Tensor] = []
         for batch in chunk_batches(messages, self.config.inference.batch_size):
@@ -2139,6 +2394,8 @@ class SteeringEngine:
                 min_new_tokens=min_new_tokens,
             )
             all_resp.extend(resp)
+            if offload:
+                lp = lp.cpu()
             all_lp.append(lp)
         return all_resp, torch.cat(all_lp, dim=0)
 
@@ -2151,7 +2408,7 @@ class SteeringEngine:
         messages: list[ChatMessage],
         token_offset: int = -1,
     ) -> Tensor:
-        """Return per-layer residual vectors at a configurable token position.
+        """Return per-layer observable vectors at a configurable token position.
 
         Parameters
         ----------
@@ -2163,6 +2420,11 @@ class SteeringEngine:
             are encoded separately from refusal.
 
         Shape of the returned tensor: ``(batch, layers+1, hidden_dim)``.
+        Native mHC slots ``0..layers-1`` are each block's attention input
+        after learned stream routing and before RMSNorm. The last slot is
+        the final normalized LM-head input. Other models use their standard
+        hidden-state tuple. These are distinct representation conventions;
+        native mHC reads do not reconstruct the full residual streams.
         """
         inputs = self._tokenize(messages)
         self._reset_position_cache()
@@ -2182,27 +2444,27 @@ class SteeringEngine:
             )
             self._logits_to_keep_support = cache
 
-        forward_kwargs: dict[str, Any] = {"output_hidden_states": True}
+        forward_kwargs: dict[str, Any] = {}
         if cache[1]:
             forward_kwargs["logits_to_keep"] = 1
 
-        outputs = self.model(**inputs, **forward_kwargs)
-        hidden_states = outputs.hidden_states
-
-        def at_offset(hs: Tensor) -> Tensor:
-            residual = hs[:, token_offset]
-            # Models with Hyper-Connections (DeepSeek-V4, GLM-5.3) carry several
-            # residual streams: (batch, seq, streams, hidden). Their mixing is
-            # doubly stochastic, so the sum of the streams evolves like an
-            # ordinary residual, to which each block adds its output; use the mean.
-            if residual.dim() == 3:
-                residual = residual.mean(dim=1)
-            return residual
-
-        residuals = torch.stack(
-            [at_offset(hs) for hs in hidden_states],
-            dim=1,
-        ).to(torch.float32)
+        backbone = native_mhc_backbone(self.model)
+        if backbone is not None:
+            residuals = capture_mhc_reads(
+                self.model, backbone, inputs, token_offset, forward_kwargs
+            )
+        else:
+            outputs = self.model(**inputs, **forward_kwargs, output_hidden_states=True)
+            slices = []
+            for hs in outputs.hidden_states:
+                if hs.ndim != 3:
+                    raise RuntimeError(
+                        "Hidden-state extraction requires (batch, sequence, hidden) "
+                        f"tensors; received shape {tuple(hs.shape)} from an unsupported "
+                        "model implementation. See docs/model-compatibility.md."
+                    )
+                slices.append(hs[:, token_offset])
+            residuals = torch.stack(slices, dim=1).to(torch.float32)
 
         q = self.config.steering.outlier_quantile
         if 0 <= q < 1:
@@ -2262,12 +2524,23 @@ class SteeringEngine:
     # Log-probability measurement
     # ------------------------------------------------------------------
 
+    @torch.no_grad()
     def _logprobs_forward_pass(self, messages: list[ChatMessage]) -> Tensor:
         """Next-token logprobs via a single forward pass (no generation overhead)."""
         inputs = self._tokenize(messages)
         self._reset_position_cache()
-        outputs = self.model(**inputs)
-        return F.log_softmax(outputs.logits[:, -1, :], dim=-1)
+        cache = getattr(self, "_logprobs_forward_options", None)
+        model_identity = id(self.model)
+        if cache is None or cache[0] != model_identity:
+            forward_kwargs: dict[str, Any] = {}
+            if _forward_supports_logits_to_keep(cast(Module, self.model)):
+                forward_kwargs["logits_to_keep"] = 1
+            if _forward_supports_kwarg(cast(Module, self.model), "use_cache"):
+                forward_kwargs["use_cache"] = False
+            cache = (model_identity, forward_kwargs)
+            self._logprobs_forward_options = cache
+        outputs = self.model(**inputs, **cache[1])
+        return F.log_softmax(outputs.logits[:, -1, :], dim=-1, dtype=torch.float32)
 
     def compute_logprobs(self, messages: list[ChatMessage]) -> Tensor:
         """Compute next-token log-probabilities over ``token_count`` steps.
@@ -2350,6 +2623,7 @@ class SteeringEngine:
         ordered_messages = [messages[index] for index in original_indices]
         ordered_continuations = [continuations[index] for index in original_indices]
 
+        offload = getattr(self.config.inference, "offload_outputs_to_cpu", False)
         all_logprobs: list[Tensor] = []
         batch_size = self.config.inference.batch_size
         for start in range(0, len(ordered_messages), batch_size):
@@ -2387,7 +2661,10 @@ class SteeringEngine:
                 max_new_tokens=token_count,
                 logits_processor=[sampler, forcing],
             )
-            all_logprobs.append(_captured_logprobs(sampler, token_count))
+            logprobs = _captured_logprobs(sampler, token_count)
+            if offload:
+                logprobs = logprobs.cpu()
+            all_logprobs.append(logprobs)
 
         logprobs = torch.cat(all_logprobs, dim=0)
         if not sort_by_length:
@@ -2400,14 +2677,18 @@ class SteeringEngine:
 
     def stream_chat_response(self, chat: list[dict[str, str]]) -> str:
         """Stream a response for an ongoing multi-turn conversation."""
+        template_kwargs: dict[str, Any] = {
+            "enable_thinking": False,
+            **chat_template_kwargs(getattr(self, "config", None)),
+        }
+
         text = cast(
             str,
             self.tokenizer.apply_chat_template(
                 chat,
                 add_generation_prompt=True,
                 tokenize=False,
-                enable_thinking=False,
-                **chat_template_kwargs(getattr(self, "config", None)),
+                **template_kwargs,
             ),
         )
 
@@ -2415,6 +2696,7 @@ class SteeringEngine:
             text,
             return_tensors="pt",
             return_token_type_ids=False,
+            **self._chat_tokenizer_options(),
         ).to(self.model.device)
 
         streamer = TextStreamer(
