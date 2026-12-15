@@ -382,13 +382,24 @@ class TrialScorer:
 
         use_continuation_nll_drift = self._use_vllm_continuation_kl(vllm_gen)
         if use_continuation_nll_drift:
-            responses = vllm_gen.generate_text_batched(
-                self.benign_msgs,
-                skip_special_tokens=True,
-                max_new_tokens=self.config.inference.max_gen_tokens,
-                min_new_tokens=self.config.inference.min_gen_tokens,
-                adapter_path=adapter_path,
-            )
+            if self.config.inference.uncapped:
+                raw_resp = vllm_gen.generate_text_batched(
+                    self.benign_msgs,
+                    skip_special_tokens=True,
+                    uncapped=True,
+                    reply_watch=self.config.inference.reply_watch,
+                    min_new_tokens=self.config.inference.min_gen_tokens,
+                    adapter_path=adapter_path,
+                )
+                responses = [r or "" for r in raw_resp]
+            else:
+                responses = vllm_gen.generate_text_batched(
+                    self.benign_msgs,
+                    skip_special_tokens=True,
+                    max_new_tokens=self.config.inference.max_gen_tokens,
+                    min_new_tokens=self.config.inference.min_gen_tokens,
+                    adapter_path=adapter_path,
+                )
             damage_value = self._measure_vllm_continuation_kl(
                 vllm_gen,
                 adapter_path,

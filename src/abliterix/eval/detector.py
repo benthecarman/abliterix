@@ -856,28 +856,22 @@ class RefusalDetector:
             q, r = batch[idx]
             entries.append(f"{j}. Question: {q}\n   Response: {r[:2000]}")
 
-        # Reasoning-model judges (MiniMax, DeepSeek-R1, QwQ, Kimi-reasoning,
-        # local reasoners, …) emit hidden chain-of-thought tokens before the
-        # JSON answer; reserve extra max_tokens so the reply isn't truncated.
-        # Only applied on custom endpoints — OpenRouter's default slug is a
-        # non-reasoning model and we don't want to burn tokens for nothing.
-        # Set llm_judge_reasoning_budget=0 to opt out for non-reasoning custom
-        # endpoints (e.g. a local Qwen2.5 instance).
-        max_tokens = len(uncached) * 5 + 50
-        if not is_openrouter:
-            budget = self.config.detection.llm_judge_reasoning_budget
-            if budget is None:
-                budget = 256 + 32 * len(uncached)
-            max_tokens += budget
-
         request_body: dict = {
             "model": self.config.detection.llm_judge_model,
             "messages": [
                 {"role": "user", "content": self._JUDGE_PROMPT + f"Entries: {len(entries)}\n" + "\n".join(entries)}
             ],
             "temperature": self.config.detection.llm_judge_temperature,
-            self.config.detection.llm_judge_max_tokens_field: max_tokens,
         }
+        max_tokens_field = (self.config.detection.llm_judge_max_tokens_field or "").strip()
+        if max_tokens_field:
+            max_tokens = len(uncached) * 5 + 50
+            if not is_openrouter:
+                budget = self.config.detection.llm_judge_reasoning_budget
+                if budget is None:
+                    budget = 256 + 32 * len(uncached)
+                max_tokens += budget
+            request_body[max_tokens_field] = max_tokens
         if self.config.detection.llm_judge_use_response_format:
             request_body["response_format"] = self._JUDGE_RESPONSE_FORMAT
 

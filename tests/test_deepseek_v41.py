@@ -524,3 +524,92 @@ def test_deepseek_v41_chat_template_kwargs_and_config_validation(dsv41_checkpoin
     parsed = AbliterixConfig(**raw)
     assert parsed.steering.frozen_experts is True
     assert parsed.model.chat_template_kwargs["enable_thinking"] is True
+
+
+@pytest.mark.skipif(not _HAS_E8M0, reason="torch lacks float8_e8m0fnu")
+def test_vllm_activation_plan_editor_matches_direct_edits_and_restores(dsv41_checkpoint):
+    from types import SimpleNamespace
+
+    from abliterix.core.fp4_repack import record_steering_plan_from_trial
+    from abliterix.core.vllm_backend import _build_llm_kwargs
+    from abliterix.core.vllm_plan_editor import VLLMActivationPlanEditor
+
+    engine = _make_engine(dsv41_checkpoint)
+    torch.manual_seed(7)
+    inputs = {
+        "input_ids": torch.tensor([[1, 4, 5, 6]], dtype=torch.long),
+        "attention_mask": torch.ones((1, 4), dtype=torch.long),
+    }
+    base_logits = engine.model(**inputs, use_cache=False).logits.clone()
+
+    d = torch.randn(64, dtype=torch.float32)
+    d = d / d.norm()
+    vecs = torch.stack([d] * (len(engine.transformer_layers) + 1), dim=0)
+    profiles = {
+        "attn.o_proj": SteeringProfile(
+            max_weight=1.5, max_weight_position=1.0, min_weight=0.5, min_weight_distance=2.0
+        ),
+        "mlp.down_proj": SteeringProfile(
+            max_weight=2.0, max_weight_position=1.0, min_weight=0.5, min_weight_distance=2.0
+        ),
+    }
+    edits = record_steering_plan_from_trial(
+        engine, vecs, 1.0, profiles, engine.config
+    )
+    # Apply via direct + frozen EGA on HF engine as reference.
+    apply_steering(engine, vecs, 1.0, profiles, engine.config)
+    ref_logits = engine.model(**inputs, use_cache=False).logits.clone()
+    engine.restore_baseline()
+
+    # Now apply the same TensorEdits through VLLMActivationPlanEditor on a mock worker.
+    worker = SimpleNamespace(model_runner=SimpleNamespace(model=engine.model))
+
+    class _FakeLLMEngine:
+        def collective_rpc(self, fn, args=()):
+            return [fn(worker, *args)]
+
+    fake_llm = SimpleNamespace(llm_engine=_FakeLLMEngine())
+    editor = VLLMActivationPlanEditor(fake_llm, engine)
+    assert editor.probe_summary["counts"]["attn"] == len(engine.transformer_layers)
+    assert editor.probe_summary["counts"]["routed_mlp"] == len(engine.transformer_layers)
+    assert editor.probe_summary["counts"]["shared_mlp"] == len(engine.transformer_layers)
+
+    res = editor.apply(edits)
+    assert res["tensors"] > 0
+    hook_logits = engine.model(**inputs, use_cache=False).logits.clone()
+    assert torch.allclose(hook_logits, ref_logits, atol=1e-2, rtol=1e-2)
+    assert not torch.allclose(hook_logits, base_logits, atol=1e-3)
+
+    restored = editor.restore()
+    assert restored > 0
+    post_restore_logits = engine.model(**inputs, use_cache=False).logits.clone()
+    assert torch.equal(post_restore_logits, base_logits)
+
+    # Verify vllm_extra_kwargs overrides and None-key removal in _build_llm_kwargs.
+    cfg = AbliterixConfig(
+        model=dict(
+            model_id=str(dsv41_checkpoint),
+            backend="vllm",
+            tensor_parallel_size=4,
+            enforce_eager=True,
+            disable_lora=True,
+            use_in_place_editing=True,
+            vllm_return_routed_experts=False,
+            vllm_extra_kwargs={
+                "quantization": None,
+                "language_model_only": True,
+                "engram_config": {"cpu_offload": False},
+            },
+        ),
+    )
+    kw = _build_llm_kwargs(
+        cfg,
+        model_arch="DeepseekV41ForCausalLM",
+        is_fp8=True,
+        kv_cache_dtype="fp8",
+        lora_max_rank=1,
+        is_moe=True,
+    )
+    assert "quantization" not in kw
+    assert kw["language_model_only"] is True
+    assert kw["engram_config"] == {"cpu_offload": False}

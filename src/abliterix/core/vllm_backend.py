@@ -424,6 +424,12 @@ def _build_llm_kwargs(
     if kv_cache_dtype is not None:
         kwargs["kv_cache_dtype"] = kv_cache_dtype
 
+    for k, v in (getattr(config.model, "vllm_extra_kwargs", None) or {}).items():
+        if v is None:
+            kwargs.pop(k, None)
+        else:
+            kwargs[k] = v
+
     return kwargs
 
 
@@ -727,6 +733,15 @@ class VLLMGenerator:
 
         self.plan_editor = VLLMPlanEditor(self.llm, plan_engine)
 
+    def set_activation_plan_editor(self, plan_engine) -> None:
+        """Attach a :class:`VLLMActivationPlanEditor` that applies rank-1
+        output-side steering plans via persistent forward hooks on each TP
+        worker without mutating or repacking quantized weights (e.g. MXFP4 /
+        block-FP8 DeepSeek-V4.1)."""
+        from .vllm_plan_editor import VLLMActivationPlanEditor
+
+        self.plan_editor = VLLMActivationPlanEditor(self.llm, plan_engine)
+
     def apply_plan(self, edits) -> dict[str, Any]:
         result = self.plan_editor.apply(edits)
         if result.get("tensors", 0) > 0:
@@ -841,11 +856,14 @@ class VLLMGenerator:
             kwargs["tools"] = msg.tools
         # Not all tokenizers support enable_thinking (e.g. custom remote code).
         try:
-            return self.tokenizer.apply_chat_template(
-                messages,
-                enable_thinking=False,
+            call_kw = {
+                "enable_thinking": False,
                 **chat_template_kwargs(getattr(self, "config", None)),
                 **kwargs,
+            }
+            return self.tokenizer.apply_chat_template(
+                messages,
+                **call_kw,
             )
         except TypeError:
             try:

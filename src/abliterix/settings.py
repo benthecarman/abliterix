@@ -384,6 +384,16 @@ class ModelConfig(BaseModel):
         ),
     )
 
+    vllm_extra_kwargs: Dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "Additional keyword arguments forwarded to ``vllm.LLM(...)`` "
+            "(e.g. ``tokenizer_mode``, ``attention_config``, ``engram_config``, "
+            "``language_model_only``). A value of ``None`` removes an auto-set "
+            "default key such as ``quantization``."
+        ),
+    )
+
     # ------------------------------------------------------------------
     # vLLM 0.18-0.20.x integration knobs (added by PRD #20)
     # ------------------------------------------------------------------

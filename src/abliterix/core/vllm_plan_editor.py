@@ -643,3 +643,232 @@ class VLLMPlanEditor:
         results = self._rpc(_worker_restore_plan)
         self._applied = False
         return int(results[0]) if results else 0
+
+
+# ---------------------------------------------------------------------------
+# Activation-space plan editor (weight-free rank-1 output projections on vLLM)
+# ---------------------------------------------------------------------------
+
+_ACT_ATTN_PATHS = (
+    "attn.wo_b",
+    "self_attn.wo_b",
+    "self_attn.o_proj",
+    "attn.o_proj",
+    "attn.wo_ud",
+    "attention.o_proj",
+    "attention.dense",
+    "attn",
+    "self_attn",
+)
+_ACT_SHARED_MLP_PATHS = (
+    "ffn.shared_experts.w2",
+    "ffn.shared_experts.down_proj",
+    "mlp.shared_experts.w2",
+    "mlp.shared_experts.down_proj",
+    "mlp.shared_expert.down_proj",
+    "ffn.shared_experts",
+    "mlp.shared_experts",
+)
+_ACT_ROUTED_MLP_PATHS = (
+    "ffn.experts",
+    "mlp.experts",
+    "ffn.routed_experts",
+    "mlp.routed_experts",
+    "block_sparse_moe.experts",
+    "moe.experts",
+    "ffn",
+    "mlp",
+)
+
+
+def _classify_activation_edit(name: str) -> tuple[int, str] | None:
+    """Map a TensorEdit logical_name to ``(layer_idx, slot)``."""
+    m = _LAYER_RE.search(name)
+    if m is None:
+        return None
+    idx, rest = int(m.group(1)), m.group(2)
+    if any(tok in rest for tok in ("wo_b", "o_proj", "wo_ud", "out_proj", "attn.", "self_attn.", "attention.")):
+        return idx, "attn"
+    if "shared_expert" in rest:
+        return idx, "shared_mlp"
+    if "experts" in rest or rest.endswith(("down_proj.weight", "w2.weight")):
+        return idx, "routed_mlp"
+    return None
+
+
+def _project_tensor_out(y: Tensor, d: Tensor, strength: float) -> Tensor:
+    d_dev = d.to(device=y.device, dtype=torch.float32)
+    y32 = y.to(torch.float32)
+    coeff = (y32 * d_dev).sum(dim=-1, keepdim=True)
+    return (y32 - strength * coeff * d_dev).to(y.dtype)
+
+
+def _worker_install_activation_hooks(worker: Any) -> dict[str, Any]:
+    """Install persistent output-projection hooks once per worker lifetime."""
+    if getattr(worker, "_abliterix_act_installed", False):
+        return dict(getattr(worker, "_abliterix_act_summary", {}))
+
+    decoder = _worker_resolve_model(worker)
+    layers = decoder.layers
+    worker._abliterix_act_plan = {}  # (layer_idx, slot) -> (direction_cpu_or_dev, strength)
+    worker._abliterix_act_handles = []
+
+    counts: dict[str, int] = {"attn": 0, "shared_mlp": 0, "routed_mlp": 0}
+    sample_paths: dict[str, str] = {}
+
+    def _find(layer: Any, paths: tuple[str, ...]) -> tuple[Any, str | None]:
+        for p in paths:
+            mod = _navigate(layer, p)
+            if mod is not None:
+                return mod, p
+        return None, None
+
+    def _make_hook(layer_idx: int, slot: str, combined_mlp: bool = False):
+        def hook(module, inp, out):  # noqa: ARG001
+            plan = worker._abliterix_act_plan
+            if not plan:
+                return out
+            entry = plan.get((layer_idx, slot))
+            if entry is None and combined_mlp:
+                entry = plan.get((layer_idx, "shared_mlp"))
+            if entry is None:
+                return out
+            d, strength = entry
+            if isinstance(out, tuple):
+                if not out or not isinstance(out[0], Tensor):
+                    return out
+                if out[0].shape[-1] != d.shape[0]:
+                    return out
+                return (_project_tensor_out(out[0], d, strength), *out[1:])
+            if isinstance(out, Tensor) and out.shape[-1] == d.shape[0]:
+                return _project_tensor_out(out, d, strength)
+            return out
+
+        return hook
+
+    for layer_idx, layer in enumerate(layers):
+        attn_mod, attn_path = _find(layer, _ACT_ATTN_PATHS)
+        if attn_mod is not None:
+            worker._abliterix_act_handles.append(
+                attn_mod.register_forward_hook(_make_hook(layer_idx, "attn"))
+            )
+            counts["attn"] += 1
+            sample_paths.setdefault("attn", str(attn_path))
+
+        routed_mod, routed_path = _find(layer, _ACT_ROUTED_MLP_PATHS)
+        shared_mod, shared_path = _find(layer, _ACT_SHARED_MLP_PATHS)
+        # Avoid double-projecting if routed_mod resolved to the whole ffn/mlp container.
+        combined = routed_path in ("ffn", "mlp")
+        if routed_mod is not None:
+            worker._abliterix_act_handles.append(
+                routed_mod.register_forward_hook(
+                    _make_hook(layer_idx, "routed_mlp", combined_mlp=combined)
+                )
+            )
+            counts["routed_mlp"] += 1
+            sample_paths.setdefault("routed_mlp", str(routed_path))
+        if shared_mod is not None and not combined and shared_mod is not routed_mod:
+            worker._abliterix_act_handles.append(
+                shared_mod.register_forward_hook(_make_hook(layer_idx, "shared_mlp"))
+            )
+            counts["shared_mlp"] += 1
+            sample_paths.setdefault("shared_mlp", str(shared_path))
+
+    summary = {"n_layers": len(layers), "counts": counts, "paths": sample_paths}
+    worker._abliterix_act_installed = True
+    worker._abliterix_act_summary = summary
+    return summary
+
+
+def _worker_apply_activation_plan(worker: Any, payload: bytes) -> dict[str, Any]:
+    """Update the persistent hooks' per-layer (direction, strength) plan."""
+    if not getattr(worker, "_abliterix_act_installed", False):
+        _worker_install_activation_hooks(worker)
+    data = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True)
+    # Place vectors on the worker's CUDA device once per trial so forward hooks
+    # never do H2D copies during decode.
+    decoder = _worker_resolve_model(worker)
+    dev = next((p.device for p in decoder.parameters()), torch.device("cpu"))
+    new_plan: dict[tuple[int, str], tuple[Tensor, float]] = {}
+    for (layer_idx, slot), (vec, strength) in data.items():
+        new_plan[(int(layer_idx), str(slot))] = (
+            vec.to(device=dev, dtype=torch.float32),
+            float(strength),
+        )
+    worker._abliterix_act_plan = new_plan
+    return {"tensors": len(new_plan), "edits": len(new_plan), "not_local": 0}
+
+
+def _worker_restore_activation_plan(worker: Any) -> int:
+    plan = getattr(worker, "_abliterix_act_plan", None)
+    if not plan:
+        return 0
+    n = len(plan)
+    plan.clear()
+    return n
+
+
+class VLLMActivationPlanEditor:
+    """Apply rank-1 output-side steering plans via persistent vLLM forward hooks.
+
+    Algebraically identical to ``W_new = W - s * d (d^T W)`` when
+    ``weight_normalization == "none"`` (the ``frozen_experts`` regime), without
+    mutating or repacking quantized weights (e.g. DeepSeek-V4.1 MXFP4 experts
+    and 32×32 block-FP8 attention/shared experts). Exposes the same interface
+    as :class:`VLLMPlanEditor` so :mod:`abliterix.optimizer` uses it directly.
+    """
+
+    def __init__(self, llm: Any, engine: Any):
+        self.llm = llm
+        self.engine = engine
+        self._applied = False
+        summaries = self._rpc(_worker_install_activation_hooks)
+        self.probe_summary = summaries[0] if summaries else {}
+
+    def _rpc(self, fn, args: tuple = ()):
+        return self.llm.llm_engine.collective_rpc(fn, args=args)
+
+    def apply(self, edits: list[TensorEdit]) -> dict[str, Any]:
+        if not edits:
+            return {"tensors": 0, "edits": 0, "not_local": 0}
+        grouped: dict[tuple[int, str], tuple[Tensor, float]] = {}
+        for edit in edits:
+            if edit.direction is None:
+                continue
+            if edit.kind == "direct":
+                if getattr(edit, "projection_side", "output") != "output":
+                    continue
+            elif edit.kind != "ega":
+                continue
+            if edit.preserve_row_norm or edit.preserve_projected_norm:
+                raise ValueError(
+                    "VLLMActivationPlanEditor requires weight_normalization='none' "
+                    f"(got preserve_row_norm={edit.preserve_row_norm}, "
+                    f"preserve_projected_norm={edit.preserve_projected_norm})"
+                )
+            key = _classify_activation_edit(edit.logical_name)
+            if key is None:
+                continue
+            if key not in grouped:
+                grouped[key] = (
+                    edit.direction.detach().to(device="cpu", dtype=torch.float32),
+                    float(edit.strength),
+                )
+        buf = io.BytesIO()
+        torch.save(grouped, buf)
+        self._applied = True
+        try:
+            results = self._rpc(_worker_apply_activation_plan, args=(buf.getvalue(),))
+        except BaseException:
+            self.restore()
+            raise
+        out = results[0] if results else {"tensors": len(grouped), "edits": len(edits), "not_local": 0}
+        out["edits"] = len(edits)
+        return out
+
+    def restore(self) -> int:
+        if not self._applied:
+            return 0
+        results = self._rpc(_worker_restore_activation_plan)
+        self._applied = False
+        return int(results[0]) if results else 0

@@ -1669,6 +1669,13 @@ class SteeringEngine:
                 if t is not None:
                     taps[(i, component)] = t.detach().to("cpu", copy=True)
         _move_to_meta(self.model)
+        for mod in self.model.modules():
+            if hasattr(mod, "_shards") and isinstance(mod._shards, list):
+                mod._shards = []
+            if hasattr(mod, "_freqs_cache"):
+                mod._freqs_cache = None
+        if hasattr(self.model, "engram_hasher"):
+            self.model.engram_hasher = None
         skeleton = copy.copy(self)
         skeleton.output_conv_taps = lambda layer_index, component: taps.get(
             (layer_index, component)
