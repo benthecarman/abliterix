@@ -1073,6 +1073,7 @@ class VLLMGenerator:
         would otherwise run to the context."""
         import copy
         import importlib
+        import time
 
         from vllm.sampling_params import RequestOutputKind
 
@@ -1085,6 +1086,9 @@ class VLLMGenerator:
         stopped: list[bool] = [False] * len(prompts)
         tag = f"watched-{id(watches)}-"
         active_ids: list[str] = []
+        t_start = time.monotonic()
+        step_n = 0
+        total_toks = 0
         try:
             for i, prompt in enumerate(prompts):
                 req_id = f"{tag}{i}"
@@ -1093,6 +1097,7 @@ class VLLMGenerator:
                 engine.add_request(req_id, prompt, p)
                 active_ids.append(req_id)
             while engine.has_unfinished_requests():
+                step_n += 1
                 for out in engine.step():
                     i = int(out.request_id.removeprefix(tag))
                     if done[i]:
@@ -1101,6 +1106,7 @@ class VLLMGenerator:
                         comp = out.outputs[0]
                         texts[i].append(comp.text)
                         new = list(comp.token_ids)
+                        total_toks += len(new)
                         finish_reason = getattr(comp, "finish_reason", None)
                     else:
                         new = []
@@ -1113,6 +1119,13 @@ class VLLMGenerator:
                     elif looped:
                         engine.abort_request([out.request_id])
                         done[i] = stopped[i] = True
+                if step_n % 250 == 0:
+                    dt = max(1e-3, time.monotonic() - t_start)
+                    print(
+                        f"    [watched] step={step_n} done={sum(done)}/{len(prompts)} "
+                        f"stopped={sum(stopped)} toks={total_toks} ({total_toks / dt:.1f} tok/s)",
+                        flush=True,
+                    )
         except BaseException:
             unfinished = [req_id for i, req_id in enumerate(active_ids) if not done[i]]
             if unfinished:
