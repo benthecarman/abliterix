@@ -180,6 +180,17 @@ class ModelConfig(BaseModel):
         ),
     )
 
+    chat_template_kwargs: Dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "Extra keyword arguments merged into ``tokenizer.apply_chat_template`` "
+            "calls (default ``enable_thinking = false``). Set e.g. "
+            "``{enable_thinking = true, reasoning_effort = 'low'}`` to extract "
+            "refusal directions and evaluate reasoning-ON compliance on "
+            "DeepSeek-V4.1-Flash."
+        ),
+    )
+
     skip_fp8_dequant: bool | None = Field(
         default=None,
         description=(

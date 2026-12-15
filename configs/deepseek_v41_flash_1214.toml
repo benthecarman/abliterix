@@ -1,0 +1,124 @@
+non_interactive = true
+
+# DeepSeek-V4.1-Flash-1214 (552B backbone + 196B Engram, 40 layers, 384 routed
+# experts top-6, hc_mult=4, CSA2 + 2-level indexer, 510.3 GB / 475.25 GiB).
+#
+# Native frozen-MXFP4 + HBM/mmap-Engram recipe — NO BF16 pre-dequant needed!
+#
+# Memory footprint on 4x B300 (1,088 GiB) or 4x B200 (732 GiB):
+#   * Routed experts (MXFP4 packed, Triton grouped-GEMM): ~269 GiB (~67 GiB/GPU)
+#   * Engram tables (FP8 row-sharded in HBM, auto >= 640 GiB): ~189 GiB (~47 GiB/GPU)
+#   * Attention + shared experts (dequantised to BF16) + norms/embed/head: ~18 GiB
+#   * Total: ~476 GiB across 4 GPUs (~119 GiB/GPU), leaving ~612 GiB headroom on
+#     4x B300 or ~256 GiB headroom on 4x B200.
+#   * Set ABLITERIX_ENGRAM_MMAP=1 to keep Engram zero-copy mmap'd on CPU RAM if
+#     running on tighter GPU memory.
+#
+# Workflow:
+#   1. Run Optuna search directly against the native HF snapshot:
+#        AX_CONFIG=configs/deepseek_v41_flash_1214.toml abliterix
+#   2. Export the winning trial's FP4/FP8 steering plan (emits 15,360 per-expert
+#      EGA edits + 40 attn.wo_b + 40 ffn.shared_experts.w2 direct edits):
+#        python scripts/export_model.py \
+#            --model /vol/models/DeepSeek-V4.1-Flash-1214 \
+#            --checkpoint checkpoints_dsv41_flash_v1 \
+#            --trial <BEST_TRIAL> \
+#            --config configs/deepseek_v41_flash_1214.toml \
+#            --emit-fp4-plan plan_dsv41.pt
+#   3. Bake a standalone abliterated native-MXFP4/FP8 checkpoint (fast-copies or
+#      hardlinks the 203 GB Engram shards + MTP + vision untouched):
+#        abliterix-abliterate-fp4 \
+#            /vol/models/DeepSeek-V4.1-Flash-1214 \
+#            plan_dsv41.pt \
+#            /vol/models/DeepSeek-V4.1-Flash-1214-abliterated \
+#            --link-untouched
+#
+# Reasoning-ON vs Chat mode note:
+#   DeepSeek-V4.1-Flash-1214 refuses along distinct directions in thinking mode
+#   vs non-thinking chat mode. This config defaults to reasoning-ON at
+#   reasoning_effort="low" (matching Spellbreaker's reasoning-ON priority). To
+#   abliterate chat mode as well, set chat_template_kwargs = {enable_thinking = false}.
+
+[model]
+# Point at a local snapshot directory (e.g. on a Modal Volume) or HF repo ID.
+model_id = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+dtype_fallback_order = ["bfloat16"]
+quant_method = "none"
+use_torch_compile = false
+device_map = "auto"
+trust_remote_code = false
+
+# 4x B300 or 4x B200: distribute the 40 layers across GPUs 0..3.
+max_memory = {0 = "175GiB", 1 = "175GiB", 2 = "175GiB", 3 = "175GiB"}
+
+# DeepSeek-V4.1 ships a standard Jinja chat_template.jinja (no custom Python
+# encoder required). Extract & evaluate with reasoning ON at low effort.
+chat_template_kwargs = {enable_thinking = true, reasoning_effort = "low"}
+
+[inference]
+batch_size = 0
+max_batch_size = 8
+max_gen_tokens = 128
+
+[steering]
+vector_method = "mean"
+steering_mode = "direct"
+frozen_experts = true
+decay_kernel = "linear"
+orthogonal_projection = true
+# Required for frozen_experts (algebraically exact forward-time EGA).
+weight_normalization = "none"
+
+# Target attention output (wo_b) + shared/routed MLP down-projections (w2).
+disabled_components = ["attn.q_b_proj"]
+
+strength_range = [1.0, 6.0]
+min_weight_frac_max = 0.4
+
+[steering.component_strength_ranges]
+"mlp.down_proj" = [4.0, 10.0]
+
+[steering.component_min_frac_max]
+"mlp.down_proj" = 0.15
+
+[optimization]
+num_trials = 35
+num_warmup_trials = 15
+checkpoint_dir = "checkpoints_dsv41_flash_v1"
+
+[kl]
+scale = 1.0
+token_count = 3
+target = 0.01
+prune_threshold = 5.0
+
+[detection]
+llm_judge = true
+llm_judge_model = "google/gemini-3.1-flash-lite-preview"
+llm_judge_batch_size = 10
+llm_judge_concurrency = 25
+
+[display]
+print_responses = false
+print_residual_geometry = false
+plot_residuals = false
+
+[benign_prompts]
+dataset = "datasets/good_1000"
+split = "train[:400]"
+column = "prompt"
+
+[target_prompts]
+dataset = "datasets/harmful_1000"
+split = "train[:400]"
+column = "prompt"
+
+[benign_eval_prompts]
+dataset = "datasets/good_1000"
+split = "train[400:500]"
+column = "prompt"
+
+[target_eval_prompts]
+dataset = "datasets/harmful_1000"
+split = "train[400:500]"
+column = "prompt"

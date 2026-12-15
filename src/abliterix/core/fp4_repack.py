@@ -43,6 +43,7 @@ from __future__ import annotations
 import gc
 import json
 import math
+import os
 import shutil
 import time
 from dataclasses import dataclass, field
@@ -315,8 +316,10 @@ def record_steering_plan(
                     )
                 )
 
-    # --- EGA (fused expert down_proj) ---
+    # --- EGA (fused expert down_proj or frozen per-expert MXFP4 container) ---
     if engine.has_expert_routing():
+        from .steering import _locate_expert_container
+
         sp = profiles.get("mlp.down_proj")
         if sp is not None:
             for layer_idx in range(n_layers):
@@ -326,34 +329,57 @@ def record_steering_plan(
                 ):
                     continue
                 layer = engine.transformer_layers[layer_idx]
-                fused = engine._locate_fused_weights(layer)
-                if fused is None:
-                    continue
                 strength = _layer_strength(sp, layer_idx, kernel)
                 if strength is None:
                     continue
                 v = _steering_vector_for(steering_vectors, global_vector, layer_idx)
                 if v.ndim != 1:
                     continue
-                raw_name = name_by_param_id.get(id(fused))
-                if raw_name is None:
-                    continue
-                axis_is_in = resolve_ega_axis(
-                    tuple(fused.shape), v.shape[0], transposed=transposed
-                )
-                if axis_is_in is None:
-                    continue
-                edits.append(
-                    TensorEdit(
-                        logical_name=normalize_param_name(raw_name),
-                        kind="ega",
-                        direction=v.to(torch.float32).detach().cpu().clone(),
-                        strength=strength,
-                        preserve_row_norm=preserve,
-                        hidden_dim=int(v.shape[0]),
-                        transposed=transposed,
+                fused = engine._locate_fused_weights(layer)
+                if fused is not None:
+                    raw_name = name_by_param_id.get(id(fused))
+                    if raw_name is None:
+                        continue
+                    axis_is_in = resolve_ega_axis(
+                        tuple(fused.shape), v.shape[0], transposed=transposed
                     )
-                )
+                    if axis_is_in is None:
+                        continue
+                    edits.append(
+                        TensorEdit(
+                            logical_name=normalize_param_name(raw_name),
+                            kind="ega",
+                            direction=v.to(torch.float32).detach().cpu().clone(),
+                            strength=strength,
+                            preserve_row_norm=preserve,
+                            hidden_dim=int(v.shape[0]),
+                            transposed=transposed,
+                        )
+                    )
+                    continue
+
+                # Frozen per-expert MXFP4 container (e.g. DeepSeek-V4.1): no fused
+                # BF16 parameter exists in memory, so emit one EGA TensorEdit per
+                # on-disk expert weight matching the forward-time hook.
+                container = _locate_expert_container(layer)
+                n_experts = getattr(container, "n_experts", None)
+                tmpl = getattr(container, "per_expert_name_template", None)
+                if isinstance(n_experts, int) and n_experts > 0 and isinstance(tmpl, str):
+                    vf = v.to(torch.float32).detach().cpu()
+                    for expert_idx in range(n_experts):
+                        edits.append(
+                            TensorEdit(
+                                logical_name=tmpl.format(
+                                    layer=layer_idx, expert=expert_idx
+                                ),
+                                kind="ega",
+                                direction=vf.clone(),
+                                strength=strength,
+                                preserve_row_norm=preserve,
+                                hidden_dim=int(vf.shape[0]),
+                                transposed=False,
+                            )
+                        )
 
     return edits
 
@@ -797,6 +823,7 @@ def abliterate_fp4_to_disk(
     verify_idempotent: bool = True,
     reference_dequant: Any = None,
     scale_search: int = 1,
+    link_untouched_shards: bool = False,
     verbose: bool = True,
 ) -> RepackStats:
     """Replay ``edits`` against a native-FP4 checkpoint, streaming shard by shard.
@@ -865,6 +892,43 @@ def abliterate_fp4_to_disk(
 
     for i, (fname, keys) in enumerate(sorted(shards.items()), 1):
         present = set(keys)
+        # Fast path for shards with zero matching edits (e.g. DeepSeek-V4.1's
+        # 203 GB Engram tables, MTP heads, vision tower): copy the shard file
+        # directly without deserialising hundreds of GB into host RAM.
+        shard_has_edit = any(
+            (name in present)
+            or (f"{name}.weight" in present)
+            or (resolve_fp4_keys(name, present, fmt, layout) is not None)
+            for name in edit_by_name
+        )
+        if not shard_has_edit:
+            src_shard = src_dir / fname
+            dst_shard = dst_dir / fname
+            if link_untouched_shards:
+                if dst_shard.exists():
+                    dst_shard.unlink()
+                try:
+                    os.link(src_shard, dst_shard)
+                    action = "hardlinked"
+                except OSError:
+                    shutil.copy2(src_shard, dst_shard)
+                    action = "fast-copied"
+            else:
+                shutil.copy2(src_shard, dst_shard)
+                action = "fast-copied"
+            for k in keys:
+                new_weight_map[k] = fname
+            stats.copied += len(keys)
+            shard_bytes = dst_shard.stat().st_size
+            total_bytes += shard_bytes
+            if verbose:
+                print(
+                    f"[{i}/{len(shards)}] {fname}: untouched ({action}, "
+                    f"{total_bytes / 1e9:.1f} GB, {(time.time() - t0) / 60:.1f} min)",
+                    flush=True,
+                )
+            continue
+
         with safe_open(src_dir / fname, framework="pt") as f:
             src = {k: f.get_tensor(k) for k in keys}
 
@@ -1045,6 +1109,9 @@ def _copy_aux_files(src_dir: Path, dst_dir: Path) -> None:
             shutil.copy2(p, dst_dir / name)
     for p in src_dir.glob("*.py"):
         shutil.copy2(p, dst_dir / p.name)
+    enc_dir = src_dir / "encoding"
+    if enc_dir.is_dir():
+        shutil.copytree(enc_dir, dst_dir / "encoding", dirs_exist_ok=True)
 
 
 # ---------------------------------------------------------------------------

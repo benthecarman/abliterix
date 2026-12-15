@@ -81,6 +81,15 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "ignores it."
         ),
     )
+    p.add_argument(
+        "--link-untouched",
+        action="store_true",
+        help=(
+            "Hardlink untouched safetensors shards (e.g. DeepSeek-V4.1's 203 GB "
+            "Engram shards) instead of copying them when src and dst are on the "
+            "same filesystem."
+        ),
+    )
     p.add_argument("--quiet", action="store_true", help="Suppress per-shard output.")
     return p.parse_args(argv)
 
@@ -113,6 +122,7 @@ def main(argv: list[str] | None = None) -> int:
             use_cuda=not args.cpu,
             verify_idempotent=not args.no_verify,
             scale_search=args.scale_search,
+            link_untouched_shards=args.link_untouched,
             verbose=not args.quiet,
         )
     except KeyboardInterrupt:

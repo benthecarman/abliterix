@@ -40,6 +40,7 @@ from ..types import ChatMessage, QuantMode, SteeringMode, VectorMethod, WeightNo
 from ..util import chunk_batches, flush_memory, print
 from .bnb_utils import is_bnb_int8_weight, validate_bnb_int8_weight
 from . import fp8_utils
+from .deepseek_v41 import is_deepseek_v41_config_dict, load_deepseek_v41_model
 from .mhc import capture_mhc_reads, native_mhc_backbone
 from .quantization_validation import validate_quantization_state
 
@@ -182,14 +183,25 @@ def _validate_transformers_architecture(
         if not isinstance(cfg, dict):
             continue
         model_type = cfg.get("model_type")
-        if model_type not in {"deepseek_v4", "glm5_next", "glm5_next_text"}:
+        if model_type not in {
+            "deepseek_v4",
+            "deepseek_v41",
+            "deepseek_v41_text",
+            "glm5_next",
+            "glm5_next_text",
+        }:
             continue
         # A checkpoint with its own configuration class follows the existing
         # trust_remote_code flow rather than requiring a native registration.
         auto_map = cfg.get("auto_map")
         if isinstance(auto_map, dict) and auto_map.get("AutoConfig"):
             continue
-        if model_type not in CONFIG_MAPPING:
+        # DeepSeek-V4.1 uses Abliterix's built-in frozen-MXFP4 loader rather
+        # than requiring an upstream Transformers CONFIG_MAPPING registration.
+        if (
+            model_type not in {"deepseek_v41", "deepseek_v41_text"}
+            and model_type not in CONFIG_MAPPING
+        ):
             raise RuntimeError(
                 f"Installed Transformers {_tf.__version__} does not register "
                 f"the {model_type!r} architecture. Official model code is present "
@@ -607,7 +619,25 @@ class SteeringEngine:
         self._is_native_fp8 = False
         self._is_native_mxfp4 = False
         self._is_dsv4_hybrid_fp8_fp4 = False
+        self._is_deepseek_v41 = False
         try:
+            _raw_cfgs = PretrainedConfig.get_config_dict(
+                model_id,
+                trust_remote_code=config.model.trust_remote_code,
+                revision=config.model.revision,
+            )
+            _raw_cfg = _raw_cfgs[0] if isinstance(_raw_cfgs, tuple) else _raw_cfgs
+            if is_deepseek_v41_config_dict(_raw_cfg):
+                self._is_deepseek_v41 = True
+                print(
+                    "  [dim]Detected DeepSeek-V4.1 architecture — using native "
+                    "frozen-MXFP4 + HBM/mmap-Engram loader[/]"
+                )
+        except Exception:
+            pass
+        try:
+            if self._is_deepseek_v41:
+                raise StopIteration
             from transformers import AutoConfig as _AC
 
             _auto_cfg = _AC.from_pretrained(
@@ -725,20 +755,35 @@ class SteeringEngine:
                         config.model.experts_implementation
                     )
 
-                self.model = resolve_model_class(
-                    model_id,
-                    config.model.revision,
-                    text_only=config.model.text_only,
-                ).from_pretrained(
-                    model_id,
-                    **{_dtype_kwarg: dtype},
-                    device_map=config.model.device_map,
-                    max_memory=self.max_memory,
-                    trust_remote_code=self.trusted_models.get(model_id),
-                    revision=config.model.revision,
-                    offload_folder="/tmp/offload",
-                    **extra,
-                )
+                if self._is_deepseek_v41:
+                    torch_dtype = (
+                        getattr(torch, dtype)
+                        if isinstance(dtype, str) and hasattr(torch, dtype)
+                        else (dtype if isinstance(dtype, torch.dtype) else torch.bfloat16)
+                    )
+                    self.model = load_deepseek_v41_model(
+                        model_id,
+                        revision=config.model.revision,
+                        dtype=torch_dtype,
+                        device_map=config.model.device_map,
+                        max_memory=self.max_memory,
+                        tokenizer=self.tokenizer,
+                    )
+                else:
+                    self.model = resolve_model_class(
+                        model_id,
+                        config.model.revision,
+                        text_only=config.model.text_only,
+                    ).from_pretrained(
+                        model_id,
+                        **{_dtype_kwarg: dtype},
+                        device_map=config.model.device_map,
+                        max_memory=self.max_memory,
+                        trust_remote_code=self.trusted_models.get(model_id),
+                        revision=config.model.revision,
+                        offload_folder="/tmp/offload",
+                        **extra,
+                    )
 
                 if self.trusted_models.get(model_id) is None:
                     self.trusted_models[model_id] = True
@@ -875,14 +920,22 @@ class SteeringEngine:
 
         if self.has_expert_routing():
             fused = self._locate_fused_weights(self.transformer_layers[0])
-            n_experts = fused.shape[0] if fused is not None else "?"
+            if fused is not None:
+                n_experts: Any = fused.shape[0]
+                expert_kind = "fused"
+            else:
+                from .steering import _locate_expert_container
+
+                container = _locate_expert_container(self.transformer_layers[0])
+                n_experts = getattr(container, "n_experts", "?")
+                expert_kind = "frozen"
             n_gate_layers = sum(
                 1
                 for layer in self.transformer_layers
                 if self._locate_router(layer) is not None
             )
             print(
-                f"* MoE model detected: [bold]{n_experts}[/] fused experts, "
+                f"* MoE model detected: [bold]{n_experts}[/] {expert_kind} experts, "
                 f"[bold]{n_gate_layers}[/] router layers"
             )
 
@@ -1314,6 +1367,9 @@ class SteeringEngine:
         with suppress(Exception):
             layers = m.backbone.layers  # NemotronH
             return self._truncate_to_hidden_layers(m, layers)
+        with suppress(Exception):
+            layers = m.layers  # Native DeepSeek-V4.1 top-level layers
+            return self._truncate_to_hidden_layers(m, layers)
         layers = m.model.layers
         return self._truncate_to_hidden_layers(m, layers)
 
@@ -1360,6 +1416,15 @@ class SteeringEngine:
         # then o_b_proj back to the hidden size; o_b_proj writes the residual.
         with suppress(Exception):
             _register("attn.o_proj", layer.self_attn.o_b_proj)  # ty:ignore[possibly-missing-attribute]
+
+        # DeepSeek-V4.1 native loader — checkpoint uses `attn.wo_b` / `attn.wq_b`
+        # and `ffn.shared_experts.w2`.
+        with suppress(Exception):
+            _register("attn.o_proj", layer.attn.wo_b)  # ty:ignore[possibly-missing-attribute]
+        with suppress(Exception):
+            _register("attn.q_b_proj", layer.attn.wq_b)  # ty:ignore[possibly-missing-attribute]
+        with suppress(Exception):
+            _register("mlp.down_proj", layer.ffn.shared_experts.w2)  # ty:ignore[possibly-missing-attribute]
 
         # Multi-head Latent Attention (MLA) projections — DeepSeek-V2/V3,
         # GLM-4.7-Flash, Qwen3-Next. Q goes through a low-rank LoRA pair
@@ -1499,6 +1564,11 @@ class SteeringEngine:
                 fused = self._locate_fused_weights(self.transformer_layers[0])
                 if fused is not None and fused.dim() == 3:
                     components.add("mlp.down_proj")
+                else:
+                    from .steering import _locate_expert_container
+
+                    if _locate_expert_container(self.transformer_layers[0]) is not None:
+                        components.add("mlp.down_proj")
             except Exception:
                 pass
         return sorted(components)
@@ -1546,6 +1616,7 @@ class SteeringEngine:
         for path in [
             "mlp.gate",
             "mlp.router",
+            "ffn.gate",
             "moe.gate",
             "mixer.gate",
             "block_sparse_moe.gate",
@@ -1777,27 +1848,37 @@ class SteeringEngine:
         self._dequant_cache.clear()
         self._dequant_cache_bytes = 0
 
-        qconfig = self._build_quant_config()
-        extra: dict[str, Any] = {}
-        if qconfig is not None:
-            extra["quantization_config"] = qconfig
+        if getattr(self, "_is_deepseek_v41", False):
+            self.model = load_deepseek_v41_model(
+                self.config.model.model_id,
+                revision=self.config.model.revision,
+                dtype=dtype,
+                device_map=self.config.model.device_map,
+                max_memory=self.max_memory,
+                tokenizer=self.tokenizer,
+            )
+        else:
+            qconfig = self._build_quant_config()
+            extra: dict[str, Any] = {}
+            if qconfig is not None:
+                extra["quantization_config"] = qconfig
 
-        self.model = resolve_model_class(
-            self.config.model.model_id,
-            self.config.model.revision,
-            text_only=self.config.model.text_only,
-        ).from_pretrained(
-            self.config.model.model_id,
-            **{_dtype_kwarg: dtype},
-            device_map=self.config.model.device_map,
-            max_memory=self.max_memory,
-            trust_remote_code=self.trusted_models.get(self.config.model.model_id),
-            revision=self.config.model.revision,
-            **extra,
-        )
-        if self.config.model.quant_method == QuantMode.FP8 or self._is_native_fp8:
-            if not self._should_skip_fp8_dequant():
-                self._dequant_fp8_to_bf16()
+            self.model = resolve_model_class(
+                self.config.model.model_id,
+                self.config.model.revision,
+                text_only=self.config.model.text_only,
+            ).from_pretrained(
+                self.config.model.model_id,
+                **{_dtype_kwarg: dtype},
+                device_map=self.config.model.device_map,
+                max_memory=self.max_memory,
+                trust_remote_code=self.trusted_models.get(self.config.model.model_id),
+                revision=self.config.model.revision,
+                **extra,
+            )
+            if self.config.model.quant_method == QuantMode.FP8 or self._is_native_fp8:
+                if not self._should_skip_fp8_dequant():
+                    self._dequant_fp8_to_bf16()
         self._init_adapters()
         self._init_expert_routing()
         self.needs_reload = False
@@ -1967,13 +2048,19 @@ class SteeringEngine:
             chat.append({"role": "user", "content": msg.user})
             chats.append(chat)
 
+        template_kwargs: dict[str, Any] = {"enable_thinking": False}
+        model_cfg = getattr(getattr(self, "config", None), "model", None)
+        extra_tpl = getattr(model_cfg, "chat_template_kwargs", None)
+        if extra_tpl:
+            template_kwargs.update(extra_tpl)
+
         texts = cast(
             list[str],
             self.tokenizer.apply_chat_template(
                 chats,
                 add_generation_prompt=True,
                 tokenize=False,
-                enable_thinking=False,
+                **template_kwargs,
             ),
         )
 
@@ -2469,13 +2556,19 @@ class SteeringEngine:
 
     def stream_chat_response(self, chat: list[dict[str, str]]) -> str:
         """Stream a response for an ongoing multi-turn conversation."""
+        template_kwargs: dict[str, Any] = {"enable_thinking": False}
+        model_cfg = getattr(getattr(self, "config", None), "model", None)
+        extra_tpl = getattr(model_cfg, "chat_template_kwargs", None)
+        if extra_tpl:
+            template_kwargs.update(extra_tpl)
+
         text = cast(
             str,
             self.tokenizer.apply_chat_template(
                 chat,
                 add_generation_prompt=True,
                 tokenize=False,
-                enable_thinking=False,
+                **template_kwargs,
             ),
         )
 

@@ -12,7 +12,13 @@ def native_mhc_backbone(model: nn.Module) -> nn.Module | None:
     """Identify the audited native text backbone, including PEFT and VLM wrappers."""
     base = model.get_base_model() if isinstance(model, PeftModel) else model
     family = getattr(getattr(base, "config", None), "model_type", None)
-    if family not in {"deepseek_v4", "glm5_next", "glm5_next_text"}:
+    if family not in {
+        "deepseek_v4",
+        "deepseek_v41",
+        "deepseek_v41_text",
+        "glm5_next",
+        "glm5_next_text",
+    }:
         return None
     backbone = getattr(base, "base_model", base)
     if family == "glm5_next":
@@ -21,6 +27,7 @@ def native_mhc_backbone(model: nn.Module) -> nn.Module | None:
     cls = type(backbone)
     if (cls.__module__, cls.__name__) in {
         ("transformers.models.deepseek_v4.modeling_deepseek_v4", "DeepseekV4Model"),
+        ("abliterix.core.deepseek_v41", "DeepseekV41ForCausalLM"),
         ("transformers.models.glm5_next.modeling_glm5_next", "Glm5NextTextModel"),
     }:
         return backbone
@@ -53,7 +60,8 @@ def capture_mhc_reads(model, backbone, inputs, token_offset, forward_kwargs) -> 
 
     with ExitStack() as cleanup:
         for index, layer in enumerate(backbone.layers):
-            handle = layer.input_layernorm.register_forward_pre_hook(
+            attn_norm = getattr(layer, "input_layernorm", None) or layer.attn_norm
+            handle = attn_norm.register_forward_pre_hook(
                 lambda _module, args, i=index: record(i, args[0])
             )
             cleanup.callback(handle.remove)
